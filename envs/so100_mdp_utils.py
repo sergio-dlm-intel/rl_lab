@@ -7,7 +7,6 @@ from envs.rotation_utils import (
     rot_mat_to_quat,
 )
 
-
 def reset_robot(default_qpos: np.ndarray) -> np.ndarray:
     """
     Reset robot joint positions around the default configuration with small
