@@ -14,8 +14,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT_DIR))
 
 from envs.so100_rl_env import SO100RLEnv
-from exercises.ex4_sac import SACAgent, SACUpdateStats
-from exercises.ex4_sac_config import SAC_PARAMETERS
+from src.ex4_sac import SACAgent, SACUpdateStats
+from src.ex4_sac_config import SAC_PARAMETERS
 from rl.buffers import ReplayBuffer
 from rl.common import ensure_dir, set_seed
 

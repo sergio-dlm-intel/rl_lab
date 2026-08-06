@@ -14,25 +14,36 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT_DIR))
 
 from envs.so100_rl_env import SO100RLEnv
-from exercises.ex3_ppo import PPOAgent
-from exercises.ex3_ppo_config import PPO_PARAMETERS
+from envs.so100_mdp_utils import _SUCCESS_DIST
+from src.ex3_ppo import PPOAgent
+from src.ex3_ppo_config import PPO_PARAMETERS
 from rl.buffers import RolloutBuffer
 from rl.common import ensure_dir, set_seed
 
 
-def evaluate_policy(env, agent, num_episodes=5):
+def evaluate_policy(env, agent, num_episodes=20, seed_base=1000):
+    """
+    Evaluate on a fixed set of object/goal placements so results are
+    comparable across iterations. The env samples placements from the global
+    np.random, so we seed it per episode and restore the state afterwards to
+    leave the training RNG stream untouched.
+    """
     returns = []
     lengths = []
+    successes = []
     ee_to_obj_dists  = []
     obj_to_goal_dists = []
 
+    rng_state = np.random.get_state()
     agent.eval_mode()
     with torch.inference_mode():
-        for _ in range(num_episodes):
+        for ep in range(num_episodes):
+            np.random.seed(seed_base + ep)
             obs, _ = env.reset()
             done = False
             episode_return = 0.0
             episode_length = 0
+            episode_success = False
             ep_ee_to_obj  = []
             ep_obj_to_goal = []
 
@@ -47,15 +58,19 @@ def evaluate_policy(env, agent, num_episodes=5):
                 done = terminated or truncated
                 ep_ee_to_obj.append(info["ee_to_obj_dist"])
                 ep_obj_to_goal.append(info["obj_to_goal_dist"])
+                episode_success |= info["obj_to_goal_dist"] < _SUCCESS_DIST
 
             returns.append(float(episode_return))
             lengths.append(int(episode_length))
+            successes.append(float(episode_success))
             ee_to_obj_dists.append(float(np.mean(ep_ee_to_obj)))
             obj_to_goal_dists.append(float(np.mean(ep_obj_to_goal)))
+    np.random.set_state(rng_state)
 
     return (
         float(np.mean(returns)),
         float(np.mean(lengths)),
+        float(np.mean(successes)),
         float(np.mean(ee_to_obj_dists)),
         float(np.mean(obj_to_goal_dists)),
     )
@@ -70,12 +85,14 @@ def main():
     gamma = config["gamma"]
     gae_lambda = config["gae_lambda"]
     save_interval = config["save_interval"]
+    eval_interval = config["eval_interval"]
+    eval_episodes = config["eval_episodes"]
 
     set_seed(seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = "cpu" #torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
-    if device.type == "cuda":
+    if device == "cuda" and torch.cuda.is_available():
         print(f"GPU name: {torch.cuda.get_device_name(0)}")
 
     xml_path = ROOT_DIR / "assets" / "mujoco" / "so100_pos_ctrl.xml"
@@ -156,7 +173,6 @@ def main():
             rollout_batch = buffer.get(device=device)
 
         stats = agent.update(rollout_batch)
-        mean_eval_return, mean_eval_length, mean_ee_to_obj, mean_obj_to_goal = evaluate_policy(eval_env, agent, num_episodes=5)
         iteration = it + 1
 
         writer.add_scalar("train/step", n_steps * iteration, iteration)
@@ -166,25 +182,42 @@ def main():
         writer.add_scalar("train/mean_surrogate_loss", stats.mean_surrogate_loss, iteration)
         writer.add_scalar("train/mean_value_loss", stats.mean_value_loss, iteration)
         writer.add_scalar("train/mean_entropy", stats.mean_entropy, iteration)
-        writer.add_scalar("eval/return", mean_eval_return, iteration)
-        writer.add_scalar("eval/length", mean_eval_length, iteration)
-        writer.add_scalar("eval/ee_to_obj_dist", mean_ee_to_obj, iteration)
-        writer.add_scalar("eval/obj_to_goal_dist", mean_obj_to_goal, iteration)
 
-        print(
+        log_line = (
             f"[PPO] iteration={iteration}/{total_iterations} "
             f"step={n_steps * iteration} "
-            f"ee_to_obj={mean_ee_to_obj:.4f} "
-            f"obj_to_goal={mean_obj_to_goal:.4f} "
             f"learning_rate={agent.learning_rate:.2e} "
             f"global_std={agent.actor.action_std.mean().item():.4f} "
             f"mean_kl={stats.mean_kl:.4f} "
             f"mean_surrogate_loss={stats.mean_surrogate_loss:.4f} "
             f"mean_value_loss={stats.mean_value_loss:.4f} "
-            f"mean_entropy={stats.mean_entropy:.4f} "
-            f"eval_return={mean_eval_return:.4f} "
-            f"eval_length={mean_eval_length:.2f}"
+            f"mean_entropy={stats.mean_entropy:.4f}"
         )
+
+        if iteration % eval_interval == 0 or iteration == total_iterations:
+            (
+                mean_eval_return,
+                mean_eval_length,
+                eval_success_rate,
+                mean_ee_to_obj,
+                mean_obj_to_goal,
+            ) = evaluate_policy(eval_env, agent, num_episodes=eval_episodes)
+
+            writer.add_scalar("eval/return", mean_eval_return, iteration)
+            writer.add_scalar("eval/length", mean_eval_length, iteration)
+            writer.add_scalar("eval/success_rate", eval_success_rate, iteration)
+            writer.add_scalar("eval/ee_to_obj_dist", mean_ee_to_obj, iteration)
+            writer.add_scalar("eval/obj_to_goal_dist", mean_obj_to_goal, iteration)
+
+            log_line += (
+                f" eval_return={mean_eval_return:.4f} "
+                f"eval_length={mean_eval_length:.2f} "
+                f"eval_success_rate={eval_success_rate:.2f} "
+                f"ee_to_obj={mean_ee_to_obj:.4f} "
+                f"obj_to_goal={mean_obj_to_goal:.4f}"
+            )
+
+        print(log_line)
 
         if (it + 1) % save_interval == 0 or (it + 1) == total_iterations:
             model_path = run_dir / f"iter_{it + 1}.pt"

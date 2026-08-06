@@ -16,7 +16,7 @@ import time
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from envs.maze_env import MazeEnv, MAZES
-from exercises.ex1_mdp import PolicyIteration, ValueIteration
+from src.ex1_mdp import PolicyIteration, ValueIteration
 from scripts.ex1_plot import plot_value_function, plot_policy, show_plots
 
 

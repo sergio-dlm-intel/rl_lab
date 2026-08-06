@@ -4,19 +4,28 @@ Supports quantitative evaluation and GUI playback.
 """
 
 import sys
+import os
 from pathlib import Path
 import argparse
 import time
 import re
 import numpy as np
 import torch
+import gymnasium as gym
+
+# MuJoCo picks its offscreen GL backend from MUJOCO_GL at import time, so this
+# must run before `mujoco` is imported (via the envs import below). Default to
+# EGL when there's no X11 display, so --record_video works out of the box in
+# headless/SSH sessions. This does not affect --play, which uses glfw directly.
+if "MUJOCO_GL" not in os.environ and not os.environ.get("DISPLAY"):
+    os.environ["MUJOCO_GL"] = "egl"
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT_DIR))
 
 from envs.so100_rl_env import SO100RLEnv
-from exercises.ex3_ppo import PPOAgent
-from exercises.ex3_ppo_config import PPO_PARAMETERS
+from src.ex3_ppo import PPOAgent
+from src.ex3_ppo_config import PPO_PARAMETERS
 from rl.common import set_seed
 
 
@@ -166,7 +175,24 @@ def main():
         action="store_true",
         help="Open a GUI window and play the learned policy.",
     )
+    parser.add_argument(
+        "--record_video",
+        action="store_true",
+        help=(
+            "Record a video of the evaluation episodes (useful in headless "
+            "environments and for debugging). Saved under logs/ppo/videos."
+        ),
+    )
+    parser.add_argument(
+        "--num_video_episodes",
+        type=int,
+        default=1,
+        help="Number of leading evaluation episodes to record when --record_video is set.",
+    )
     args = parser.parse_args()
+
+    if args.play and args.record_video:
+        raise ValueError("--play and --record_video cannot be used at the same time.")
 
     config = PPO_PARAMETERS
     seed = config["seed"]
@@ -187,16 +213,35 @@ def main():
             raise FileNotFoundError(f"Checkpoint not found: {model_path}")
 
     xml_path = (ROOT_DIR / "assets" / "mujoco" / "so100_pos_ctrl.xml").resolve()
-    render_mode = "human" if args.play else None
+    if args.play:
+        render_mode = "human"
+    elif args.record_video:
+        render_mode = "rgb_array"
+    else:
+        render_mode = None
 
     env = SO100RLEnv(xml_path=xml_path, render_mode=render_mode)
+    state_dim = env.state_dim
+    action_dim = env.action_dim
+
+    if args.record_video:
+        video_dir = ROOT_DIR / "logs" / "ppo" / "videos"
+        video_dir.mkdir(parents=True, exist_ok=True)
+
+        env = gym.wrappers.RecordVideo(
+            env,
+            video_folder=str(video_dir),
+            episode_trigger=lambda episode_id: episode_id < args.num_video_episodes,
+            name_prefix="ppo_so100_eval",
+        )
+        print(f"Video will be saved to: {video_dir}")
 
     if args.play:
         print("Play mode enabled: opening GUI window...")
 
     agent = PPOAgent(
-        obs_dim=env.state_dim,
-        act_dim=env.action_dim,
+        obs_dim=state_dim,
+        act_dim=action_dim,
         hidden_sizes=config["hidden_sizes"],
         n_steps=config["n_steps"],
         mini_batch_size=config["mini_batch_size"],

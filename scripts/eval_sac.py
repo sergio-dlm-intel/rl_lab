@@ -15,8 +15,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT_DIR))
 
 from envs.so100_rl_env import SO100RLEnv
-from exercises.ex4_sac import SACAgent
-from exercises.ex4_sac_config import SAC_PARAMETERS
+from src.ex4_sac import SACAgent
+from src.ex4_sac_config import SAC_PARAMETERS
 from rl.common import set_seed
 
 

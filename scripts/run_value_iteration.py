@@ -5,7 +5,7 @@ import argparse
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from envs.grid_world import CliffWalkingEnv
-from exercises.ex1_mdp import ValueIteration
+from src.ex1_mdp import ValueIteration
 from scripts.ex1_plot import plot_value_function, plot_policy, show_plots
 
 

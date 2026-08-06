@@ -33,7 +33,8 @@ def reset_object_position(base_pos: np.ndarray) -> np.ndarray:
 def reset_goal_position(base_pos: np.ndarray, object_pos: np.ndarray, min_dist: float = 0.10) -> np.ndarray:
     """
     Sample a random goal position on the floor, at least min_dist (XY) from the object.
-    Z is fixed at 0.001 to sit flush with the flat goal marker geometry.
+    Z is fixed at 0.02 (cube resting center height) so obj_to_goal_dist can reach ~0
+    when the cube is placed; a floor-level goal keeps a placed cube 0.019 m away.
     Uses rejection sampling; falls back to a fixed offset if all samples fail.
     """
     base_pos = np.asarray(base_pos, dtype=np.float64)
@@ -42,10 +43,10 @@ def reset_goal_position(base_pos: np.ndarray, object_pos: np.ndarray, min_dist: 
             low=np.array([0.15, -0.15]),
             high=np.array([0.35,  0.15]),
         )
-        goal_pos = np.array([base_pos[0] + xy[0], base_pos[1] + xy[1], 0.001])
+        goal_pos = np.array([base_pos[0] + xy[0], base_pos[1] + xy[1], _TABLE_Z])
         if np.linalg.norm(goal_pos[:2] - object_pos[:2]) >= min_dist:
             return goal_pos
-    return np.array([base_pos[0] + 0.35, base_pos[1] - 0.15, 0.001])
+    return np.array([base_pos[0] + 0.35, base_pos[1] - 0.15, _TABLE_Z])
 
 
 def process_action(action: np.ndarray, jnt_range: np.ndarray) -> np.ndarray:
@@ -60,7 +61,9 @@ def process_action(action: np.ndarray, jnt_range: np.ndarray) -> np.ndarray:
     return (action + 1.0) * 0.5 * (high - low) + low
 
 
-_LIFT_HEIGHT = 0.08  # metres above floor to consider object lifted
+_TABLE_Z     = 0.02  # object resting height (box half-size)
+_LIFT_HEIGHT = 0.04  # metres above floor to consider object clearly lifted
+_SUCCESS_DIST = 0.025
 
 
 def compute_reward(
@@ -68,16 +71,46 @@ def compute_reward(
     obj_to_goal_dist: float,
     obj_z: float,
     q_vel: np.ndarray,
+    grasp_score: float,
 ) -> float:
-    lifted = obj_z > _LIFT_HEIGHT
+    """
+    Staged reward with strict dominance: each stage's floor exceeds the previous
+    stage's ceiling, so progressing is always more profitable than camping.
+    Per-step ceilings: hover 0.1 -> touch 0.4 -> hold+lift 0.9 -> carry ~1.9
+    -> placed ~5.2.
 
-    reach_reward = np.exp(-10.0 * ee_to_obj_dist)
-    place_reward = np.exp(-10.0 * obj_to_goal_dist) if lifted else 0.0
-    lift_bonus   = 0.5 if lifted else 0.0
-    success_bonus = 2.0 if (lifted and obj_to_goal_dist < 0.02) else 0.0
-    vel_penalty  = 0.01 * float(np.max(np.square(q_vel[:6])))
+    grasp_score in {0.0, 0.5, 1.0}: fraction of jaw sides (fixed/moving) currently
+    in contact with the object. holding requires both jaws — a real pinch, not a
+    one-finger push. Lift and transport only pay while the object is held, so the
+    agent can't get paid for flicking or wedging the cube.
+    """
+    lifted  = obj_z > _LIFT_HEIGHT
+    holding = grasp_score >= 1.0
 
-    return float(reach_reward + place_reward + lift_bonus + success_bonus - vel_penalty)
+    # Stage 1 — reach: breadcrumb only, ceiling 0.1
+    reward = 0.1 * (1.0 - np.tanh(10.0 * ee_to_obj_dist))
+
+    # Stage 2 — grasp: both pads = 0.3 > reach ceiling
+    reward += 0.3 * grasp_score
+
+    # Stage 3 — lift: binary bonus once clearly off the floor while held.
+    # Binary (not proportional to height) so lowering the cube over the goal
+    # to place it does not cost reward.
+    if holding and lifted:
+        reward += 0.5
+
+    # Stage 4 — transport: dense while holding, coarse + fine kernels, ceiling 1.0
+    if holding:
+        reward += 0.7 * (1.0 - np.tanh(3.0 * obj_to_goal_dist))
+        reward += 0.3 * (1.0 - np.tanh(15.0 * obj_to_goal_dist))
+
+    # Stage 5 — success: dominates everything and keeps paying every step,
+    # so placing the cube and staying put is the best remaining policy
+    if obj_to_goal_dist < _SUCCESS_DIST:
+        reward += 5.0
+
+    reward -= 0.01 * float(np.max(np.square(q_vel[:6])))
+    return float(reward)
 
 
 def get_obs(
@@ -88,11 +121,12 @@ def get_obs(
     base_rot_w: np.ndarray,
     obj_pos_w: np.ndarray,
     goal_pos_w: np.ndarray,
+    grasp_score: float,
 ) -> np.ndarray:
     """
     Build observation vector in the robot base frame.
 
-    Observation layout (25D):
+    Observation layout (26D):
         qpos          [6]  joint positions (includes gripper jaw)
         ee_pos_base   [3]  end-effector position in base frame
         ee_quat_base  [4]  end-effector orientation in base frame
@@ -100,6 +134,7 @@ def get_obs(
         ee_to_obj     [3]  object - ee  (approach vector)
         goal_pos_base [3]  placement goal position in base frame
         obj_to_goal   [3]  goal - object  (placement vector)
+        grasp_score   [1]  fraction of jaw sides in contact with the object
     """
     qpos = np.asarray(qpos[:6], dtype=np.float64)
     ee_pos_w = np.asarray(ee_pos_w, dtype=np.float64)
@@ -131,5 +166,6 @@ def get_obs(
         ee_to_obj,
         goal_pos_base,
         obj_to_goal,
+        np.array([grasp_score], dtype=np.float64),
     ])
     return obs.astype(np.float32)

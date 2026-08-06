@@ -314,25 +314,40 @@ class PPOAgent:
             mean_entropy=mean_entropy,
         )
 
-    def save(self, path) -> None:
+    def save(self, path, iteration: int = 0) -> None:
         """
-        Save model parameters and optimizer state.
+        Save model parameters and full training state (optimizer, adaptive
+        learning rate, iteration counter) so training can be resumed.
         """
         checkpoint = {
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
             "optimizer": self.optimizer.state_dict(),
+            "learning_rate": self.learning_rate,
+            "iteration": iteration,
         }
         torch.save(checkpoint, path)
 
-    def load(self, path) -> None:
+    def load(self, path) -> int:
         """
-        Load model parameters and optimizer state.
+        Load model parameters and training state.
+
+        Returns the iteration the checkpoint was saved at (0 for checkpoints
+        created before iteration tracking existed), so callers can resume
+        the training loop from there.
         """
         checkpoint = torch.load(path, map_location=self.device)
         self.actor.load_state_dict(checkpoint["actor"])
         self.critic.load_state_dict(checkpoint["critic"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
+        # Restore the KL-adaptive learning rate; older checkpoints carry it
+        # only inside the optimizer state.
+        self.learning_rate = checkpoint.get(
+            "learning_rate", self.optimizer.param_groups[0]["lr"]
+        )
+        for param_group in self.optimizer.param_groups:
+            param_group["lr"] = self.learning_rate
+        return int(checkpoint.get("iteration", 0))
 
     def train_mode(self) -> None:
         """

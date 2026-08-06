@@ -24,8 +24,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT_DIR))
 
 from envs.cartpole_wrapper import CartPoleWrapper
-from exercises.ex2_dqn import ReplayBuffer, DQN
-from exercises.ex2_dqn_config import DQN_PARAMETERS
+from src.ex2_dqn import ReplayBuffer, DQN
+from src.ex2_dqn_config import DQN_PARAMETERS
 from utils.train import CartpoleEncoder
 
 # Path to the trained encoder checkpoint (edit to match your saved file)

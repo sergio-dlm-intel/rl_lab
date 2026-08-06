@@ -28,6 +28,7 @@ class SO100RLEnv(gym.Env):
 
         self.render_mode = render_mode
         self.viewer = None
+        self.renderer = None
 
         # Timing
         self.sim_timestep = self.model.opt.timestep
@@ -49,9 +50,15 @@ class SO100RLEnv(gym.Env):
         self._obj_dofadr  = self.model.jnt_dofadr[obj_jnt_id]
         self._goal_mocap_id = self.model.body_mocapid[self.model.body("goal").id]
 
-        # Task distances (updated each step, exposed via info dict)
+        # Jaw pad geoms used for contact-based grasp detection
+        self._fixed_pad_ids  = {self.model.geom(f"fixed_jaw_pad_{i}").id  for i in range(1, 5)}
+        self._moving_pad_ids = {self.model.geom(f"moving_jaw_pad_{i}").id for i in range(1, 5)}
+        self._obj_geom_id = self.model.geom("object_geom").id
+
+        # Task distances / grasp state (updated each step, exposed via info dict)
         self.ee_to_obj_dist  = 0.0
         self.obj_to_goal_dist = 0.0
+        self.grasp_score = 0.0
 
         # Spaces — derived from a cold _get_obs call
         obs = self._get_obs()
@@ -96,6 +103,7 @@ class SO100RLEnv(gym.Env):
         self.current_step    = 0
         self.ee_to_obj_dist  = 0.0
         self.obj_to_goal_dist = 0.0
+        self.grasp_score = 0.0
 
         obs = self._get_obs()
         return obs, {}
@@ -104,10 +112,31 @@ class SO100RLEnv(gym.Env):
         # jnt_range includes the object freejoint; slice to the 6 actuated robot joints only
         return process_action(action, self.model.jnt_range[:6])
 
+    def _compute_grasp_score(self) -> float:
+        """
+        Fraction of jaw sides (fixed/moving) with at least one pad touching the
+        object: 0.0, 0.5, or 1.0. Requiring both sides distinguishes a pinch
+        from a one-finger push.
+        """
+        fixed = moving = False
+        for i in range(self.data.ncon):
+            contact = self.data.contact[i]
+            if contact.geom1 == self._obj_geom_id:
+                other = contact.geom2
+            elif contact.geom2 == self._obj_geom_id:
+                other = contact.geom1
+            else:
+                continue
+            fixed  |= other in self._fixed_pad_ids
+            moving |= other in self._moving_pad_ids
+        return 0.5 * (float(fixed) + float(moving))
+
     def _compute_reward(self) -> float:
         q_vel = self.data.qvel.flat[:].copy()
         obj_z = float(self.data.body("object").xpos[2])
-        return compute_reward(self.ee_to_obj_dist, self.obj_to_goal_dist, obj_z, q_vel)
+        return compute_reward(
+            self.ee_to_obj_dist, self.obj_to_goal_dist, obj_z, q_vel, self.grasp_score
+        )
 
     def step(self, action):
         action = np.asarray(action, dtype=np.float32)
@@ -122,6 +151,7 @@ class SO100RLEnv(gym.Env):
 
         self.ee_to_obj_dist   = float(np.linalg.norm(ee_pos  - obj_pos))
         self.obj_to_goal_dist = float(np.linalg.norm(obj_pos - goal_pos))
+        self.grasp_score      = self._compute_grasp_score()
 
         reward = self._compute_reward()
 
@@ -137,6 +167,7 @@ class SO100RLEnv(gym.Env):
         info = {
             "ee_to_obj_dist":   self.ee_to_obj_dist,
             "obj_to_goal_dist": self.obj_to_goal_dist,
+            "grasp_score":      self.grasp_score,
         }
         return obs, reward, terminated, truncated, info
 
@@ -157,16 +188,28 @@ class SO100RLEnv(gym.Env):
             base_rot_w=base_rot_w,
             obj_pos_w=obj_pos_w,
             goal_pos_w=goal_pos_w,
+            grasp_score=self.grasp_score,
         )
 
     def render(self):
-        if self.render_mode != "human":
-            return
-        if self.viewer is None:
-            self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
-        self.viewer.sync()
+        if self.render_mode == "human":
+            if self.viewer is None:
+                self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
+            self.viewer.sync()
+            return None
+
+        if self.render_mode == "rgb_array":
+            if self.renderer is None:
+                self.renderer = mujoco.Renderer(self.model, height=480, width=640)
+            self.renderer.update_scene(self.data)
+            return self.renderer.render()
+
+        return None
 
     def close(self):
         if self.viewer is not None:
             self.viewer.close()
             self.viewer = None
+        if self.renderer is not None:
+            self.renderer.close()
+            self.renderer = None

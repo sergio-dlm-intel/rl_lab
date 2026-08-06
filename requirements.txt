@@ -7,3 +7,4 @@ moviepy
 pygame
 mujoco
 tensorboard==2.20.0
+mani_skill>=3.0.0
