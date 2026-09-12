@@ -10,12 +10,34 @@ from rl.networks import GaussianActor, ValueNet
 from rl.buffers import RolloutBatch
 
 
+def _grad_norm(module: nn.Module) -> torch.Tensor:
+    """
+    L2 norm of a module's gradients, matching clip_grad_norm_'s convention.
+
+    Returns a 0-dim CUDA tensor, NOT a float: converting to Python here would
+    force a GPU->CPU sync on every minibatch (512 per iteration at the current
+    config), which measurably slows training. Callers accumulate the tensors and
+    convert once per update. Wall-clock is a reported axis for this project, so
+    a diagnostic must not distort it.
+    """
+    grads = [p.grad for p in module.parameters() if p.grad is not None]
+    if not grads:
+        return torch.zeros((), device=next(module.parameters()).device)
+    return torch.norm(torch.stack([g.detach().norm(2) for g in grads]), 2)
+
+
 @dataclass
 class PPOUpdateStats:
     mean_kl: float
     mean_surrogate_loss: float
     mean_value_loss: float
     mean_entropy: float
+    # Pre-clip gradient norms, reported separately for actor and critic. The
+    # update clips the two jointly (one clip_grad_norm_ over the chained
+    # parameters), so a large critic gradient scales the actor's update down
+    # too. Logging both makes that coupling visible instead of silent.
+    mean_grad_norm_actor: float = 0.0
+    mean_grad_norm_critic: float = 0.0
 
 
 class PPOAgent:
@@ -40,6 +62,8 @@ class PPOAgent:
         learning_rate: float = 1.0e-3,
         target_kl: float = 0.05,
         max_grad_norm: float = 1.0,
+        min_lr: float = 1.0e-5,
+        max_lr: float = 1.0e-3,
         device: torch.device = torch.device("cpu"),
     ):
         self.n_steps = n_steps
@@ -54,6 +78,8 @@ class PPOAgent:
         self.learning_rate = learning_rate
         self.target_kl = target_kl
         self.max_grad_norm = max_grad_norm
+        self.min_lr = min_lr
+        self.max_lr = max_lr
         self.device = device
 
         self.actor = GaussianActor(obs_dim, act_dim, hidden_sizes).to(self.device)
@@ -237,6 +263,9 @@ class PPOAgent:
         mean_surrogate_loss = 0
         mean_value_loss = 0
         mean_entropy = 0
+        # Accumulated on-device; converted to Python floats once, after the loop.
+        sum_grad_norm_actor = torch.zeros((), device=self.device)
+        sum_grad_norm_critic = torch.zeros((), device=self.device)
         num_updates = 0
 
         for mini_batch in self.mini_batch_generator(rollout_batch):
@@ -273,8 +302,10 @@ class PPOAgent:
                 std_batch
             )
             self.learning_rate = self.adjust_learning_rate(
-                kl, 
-                current_lr=self.learning_rate, 
+                kl,
+                current_lr=self.learning_rate,
+                min_lr=self.min_lr,
+                max_lr=self.max_lr,
             )
             for param_group in self.optimizer.param_groups:
                 param_group["lr"] = self.learning_rate
@@ -293,8 +324,17 @@ class PPOAgent:
 
             self.optimizer.zero_grad()
             loss.backward()
+            # Measure each network's gradient norm before the shared clip, so
+            # the two can be compared (diagnostic only; does not alter the update).
+            with torch.no_grad():
+                sum_grad_norm_actor += _grad_norm(self.actor)
+                sum_grad_norm_critic += _grad_norm(self.critic)
             nn.utils.clip_grad_norm_(chain(self.actor.parameters(), self.critic.parameters()), self.max_grad_norm)
             self.optimizer.step()
+            # Keep a floor under the policy std. With entropy_coeff = 0 the
+            # surrogate loss shrinks log_std monotonically and exploration
+            # collapses long before a manipulation task is solved.
+            self.actor.clamp_log_std()
 
             mean_kl += kl.item()
             mean_surrogate_loss += surrogate_loss.item()
@@ -306,12 +346,17 @@ class PPOAgent:
         mean_surrogate_loss /= num_updates
         mean_value_loss /= num_updates
         mean_entropy /= num_updates
+        # The single GPU->CPU sync for both diagnostics, once per update.
+        mean_grad_norm_actor = float(sum_grad_norm_actor) / num_updates
+        mean_grad_norm_critic = float(sum_grad_norm_critic) / num_updates
 
         return PPOUpdateStats(
             mean_kl=mean_kl,
             mean_surrogate_loss=mean_surrogate_loss,
             mean_value_loss=mean_value_loss,
             mean_entropy=mean_entropy,
+            mean_grad_norm_actor=mean_grad_norm_actor,
+            mean_grad_norm_critic=mean_grad_norm_critic,
         )
 
     def save(self, path, iteration: int = 0) -> None:

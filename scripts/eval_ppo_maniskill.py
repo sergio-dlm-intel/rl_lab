@@ -25,6 +25,7 @@ from mani_skill.vector.wrappers.gymnasium import ManiSkillVectorEnv
 from src.ex3_ppo import PPOAgent
 from src.ex3_ppo_config import PPO_MANISKILL_PARAMETERS
 from rl.common import set_seed
+from rl.evaluation import evaluate, DEFAULT_N_EVAL_EPISODES, EVAL_SEED_BASE
 
 
 def find_latest_checkpoint(log_root: Path) -> Path:
@@ -104,6 +105,77 @@ def evaluate_policy(env, agent, num_episodes, seed_base=1000, real_time=False, r
     return returns, lengths, successes
 
 
+def build_agent(config, obs_dim, act_dim, device, model_path):
+    agent = PPOAgent(
+        obs_dim=obs_dim,
+        act_dim=act_dim,
+        hidden_sizes=config["hidden_sizes"],
+        n_steps=config["num_steps"] * config["num_envs"],
+        mini_batch_size=config["mini_batch_size"],
+        n_epochs=config["n_epochs"],
+        gamma=config["gamma"],
+        gae_lambda=config["gae_lambda"],
+        surrogate_loss_coeff=config["surrogate_loss_coeff"],
+        value_loss_coeff=config["value_loss_coeff"],
+        entropy_coeff=config["entropy_coeff"],
+        clip_ratio=config["clip_ratio"],
+        learning_rate=config["learning_rate"],
+        target_kl=config["target_kl"],
+        max_grad_norm=config["max_grad_norm"],
+        device=device,
+    )
+    agent.load(str(model_path))
+    agent.eval_mode()
+    return agent
+
+
+def run_quantitative(config, model_path, device, num_episodes):
+    """Score a checkpoint with the frozen protocol (parallel envs, fixed seeds)."""
+    sim_backend = "physx_cuda" if device.type == "cuda" else "physx_cpu"
+    env = gym.make(
+        config["env_id"],
+        num_envs=config["num_eval_envs"],
+        obs_mode=config["obs_mode"],
+        control_mode=config["control_mode"],
+        reward_mode=config["reward_mode"],
+        sim_backend=sim_backend,
+    )
+    if isinstance(env.action_space, gym.spaces.Dict):
+        env = FlattenActionSpaceWrapper(env)
+    env = ManiSkillVectorEnv(
+        env, auto_reset=True, ignore_terminations=False, record_metrics=True
+    )
+
+    obs_dim = env.single_observation_space.shape[0]
+    act_dim = env.single_action_space.shape[0]
+    agent = build_agent(config, obs_dim, act_dim, device, model_path)
+    print(f"Loaded checkpoint from: {model_path}")
+
+    result = evaluate(agent, env, n_episodes=num_episodes, seed_base=EVAL_SEED_BASE)
+    env.close()
+
+    print("\n===== Evaluation Summary (frozen protocol) =====")
+    print(f"Episodes per mode    : {result.n_episodes}  (seed_base={EVAL_SEED_BASE})")
+    print(f"{'':22}{'deterministic':>16}{'stochastic':>16}")
+    print(f"{'':22}{'(policy mean)':>16}{'(as trained)':>16}")
+
+    det, stoch = result.deterministic, result.stochastic
+
+    def row(label, fmt, a, b):
+        print(f"{label:<22}{format(a, fmt):>16}{format(b, fmt):>16}")
+
+    row("Success rate", ".3f", det.success_rate, stoch.success_rate)
+    row("  successes", "d", det.n_success, stoch.n_success)
+    row("Mean return", ".3f", det.mean_return, stoch.mean_return)
+    row("  std", ".3f", float(det.returns.std()), float(stoch.returns.std()))
+    row("Median return", ".3f", float(np.median(det.returns)), float(np.median(stoch.returns)))
+    row("Min return", ".3f", float(det.returns.min()), float(stoch.returns.min()))
+    row("Max return", ".3f", float(det.returns.max()), float(stoch.returns.max()))
+    row("Mean episode length", ".2f", det.mean_length, stoch.mean_length)
+    row("Steps-to-success", ".2f", det.mean_steps_to_success, stoch.mean_steps_to_success)
+    print("\nHeadline = deterministic. Steps-to-success is over successful episodes only.")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Evaluate or play a trained PPO policy on ManiSkill PickCubeSO100-v1."
@@ -121,8 +193,11 @@ def main():
     parser.add_argument(
         "--num_eval_episodes",
         type=int,
-        default=20,
-        help="Number of evaluation episodes.",
+        default=DEFAULT_N_EVAL_EPISODES,
+        help=(
+            "Number of evaluation episodes for the quantitative summary "
+            "(frozen protocol default). Ignored in --play / --record_video mode."
+        ),
     )
     parser.add_argument(
         "--play",
@@ -161,6 +236,13 @@ def main():
         model_path = Path(args.model_path).expanduser().resolve()
         if not model_path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {model_path}")
+
+    # Quantitative scoring uses the frozen protocol (parallel envs, fixed eval
+    # seeds) shared with training. --play / --record_video keep the single-env
+    # sequential path below for viewer/video playback.
+    if not args.play and not args.record_video:
+        run_quantitative(config, model_path, device, args.num_eval_episodes)
+        return
 
     if args.play:
         render_mode = "human"

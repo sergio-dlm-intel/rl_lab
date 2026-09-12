@@ -2,5 +2,5 @@ logs/
 *.vscode
 *__pycache__
 .venv/
-rl/
 .DS_Store
+/results/

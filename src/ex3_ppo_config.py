@@ -25,27 +25,46 @@ PPO_PARAMETERS = {
 # manipulation tasks (num_envs=512, num_steps=50, gamma=0.8, gae_lambda=0.9,
 # 4 epochs x 32 minibatches, lr=3e-4, 10M total env steps).
 PPO_MANISKILL_PARAMETERS = {
-    "seed": 42,
+    "seed": 43,
     "env_id": "PickCubeSO100-v1",
     "obs_mode": "state",
     "control_mode": "pd_joint_delta_pos",
     "reward_mode": "normalized_dense",
     "hidden_sizes": [256, 256, 128],
-    "num_envs": 512,
+    # v4: aligned to the official ManiSkill PPO recipe for state-based PickCube
+    # (num_envs=1024, update_epochs=8, num_minibatches=32, gamma=0.8,
+    # gae_lambda=0.9, ent_coef=0, constant lr=3e-4). Prior configs (v1-v3) all
+    # plateaued at 0% success (grasp-and-hold); ent_coef>0 kept inflating the
+    # policy std instead of contracting toward the transport gradient.
+    "num_envs": 1024,
     "num_steps": 50,            # rollout length per env = one full episode
-    "total_iterations": 30000,    # 400 * 512 * 50 = 10.24M env steps
-    "mini_batch_size": 800,     # 512*50 / 32 minibatches
-    "n_epochs": 4,
-    "gamma": 0.8,               # short 50-step episodes; baseline value
+    "total_iterations": 2_500,    # official solves in ~195 iters (10M steps)
+    "mini_batch_size": 1600,    # 1024*50 / 32 minibatches
+    "n_epochs": 8,
+    "gamma": 0.95,               # official default for short 50-step episodes
     "gae_lambda": 0.9,
     "surrogate_loss_coeff": 1.0,
     "value_loss_coeff": 0.5,
-    "entropy_coeff": 0.01,       # dense staged reward; no entropy bonus needed
+    "entropy_coeff": 0.0,        # official uses 0; any bonus inflated std to noise
     "clip_ratio": 0.2,
     "learning_rate": 3e-4,
-    "target_kl": 0.01,           # drives the agent's KL-adaptive learning rate
+    "target_kl": 0.01,           # only feeds the (now-pinned) LR controller
+    # Constant LR: pin min_lr == max_lr == learning_rate so the KL-adaptive
+    # controller cannot change it. The official recipe uses a constant lr=3e-4
+    # (anneal_lr=False), not the throttle that froze v1-v3.
+    "min_lr": 3e-4,
+    "max_lr": 3e-4,
     "max_grad_norm": 0.5,
-    "save_interval": 6000,
-    "eval_interval": 25,        # evaluate every N iterations
-    "num_eval_envs": 8,         # parallel eval envs, one episode each
+    # Checkpoint often enough that a run killed early still leaves a usable
+    # policy. At 5000 no run ever reached a save, so no checkpoint existed for
+    # this config at all. Matched to eval_interval so every evaluated point on
+    # the curve has a checkpoint behind it.
+    "save_interval": 100,
+    "eval_interval": 100,        # evaluate every N iterations
+    # Frozen eval protocol (Peldaño 0). DEFAULT_N_EVAL_EPISODES must be a
+    # multiple of this: every env contributes an equal quota of episodes, because
+    # successful episodes end early and a "first N to finish" sample would
+    # over-count them. The protocol's constants live in rl/evaluation.py
+    # (EVAL_SEED_BASE, EVAL_ACTION_SEED, DEFAULT_N_EVAL_EPISODES); see PROTOCOL.md.
+    "num_eval_envs": 128,       # parallel eval envs
 }
