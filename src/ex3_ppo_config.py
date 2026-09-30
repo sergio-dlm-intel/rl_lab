@@ -25,7 +25,7 @@ PPO_PARAMETERS = {
 # manipulation tasks (num_envs=512, num_steps=50, gamma=0.8, gae_lambda=0.9,
 # 4 epochs x 32 minibatches, lr=3e-4, 10M total env steps).
 PPO_MANISKILL_PARAMETERS = {
-    "seed": 43,
+    "seed": 44,
     "env_id": "PickCubeSO100-v1",
     "obs_mode": "state",
     "control_mode": "pd_joint_delta_pos",

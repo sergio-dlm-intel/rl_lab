@@ -6,8 +6,9 @@ Companion to `plan_swifttd_percepcion.md` and `guia_peldano0.md`.
 Peldaños 1 and 2 import `rl.evaluation.evaluate` unchanged. Any change here
 invalidates every number measured before it.
 
-Status: constants frozen, γ = 0.95 decided (see below). Baseline table has seed 42;
-seeds 43 and 44 pending.
+Status: **Peldaño 0 closed.** Constants frozen, γ = 0.95 decided (see below),
+privileged baseline measured on 3 seeds. The numbers below are the project's
+upper bound; Peldaños 1 and 2 are measured against them with this same module.
 
 ---
 
@@ -195,34 +196,107 @@ Caveat: one seed per arm, and the γ=0.8 arm was resumed mid-run (its RNG stream
 and wall-clock accumulator were reset). The effect size is far too large to be
 conditioning noise, but the 3-seed baseline is what fixes the numbers.
 
-The seed-42 baseline below confirms the pilot's γ=0.95 arm on a clean run:
-0.891 det / 0.944 stoch, against the pilot's 0.91 / 0.95.
+The baseline below confirms the pilot's γ=0.95 arm on three clean runs:
+0.909 ± 0.030 det, 0.944 ± 0.005 stoch, against the pilot's 0.91 / 0.95 — the
+pilot's single seed was accurate. The γ=0.8 vs γ=0.95 gap (0.45 → 0.91 det) is
+**15× the seed-to-seed std** now measured at γ=0.95, so the one-seed-per-arm
+caveat on that decision is settled: γ = 0.95 stands.
 
 ---
 
-## Reference table (3-seed baseline — 1/3 seeds in)
+## Reference table — privileged baseline, 3 seeds (FROZEN)
 
-Headline = deterministic; stochastic in parentheses.
+**This is the project's upper bound.** Headline = deterministic; stochastic in
+parentheses.
 
 | Metric | Seed 42 | Seed 43 | Seed 44 | Mean ± std |
 |---|---|---|---|---|
-| Success rate final | **0.891** (0.944) | | | |
-| Mean return final | 11.07 (11.40) | | | |
-| Steps-to-success (successes only) | 28.04 (32.94) | | | |
-| Env-steps to 80% success | 61.4 M (41.0 M) | | | |
-| Wall-clock to 80% success | 59.8 min (39.5 min) | | | |
+| Success rate final | 0.891 (0.944) | 0.894 (0.939) | 0.944 (0.948) | **0.909 ± 0.030** (0.944 ± 0.005) |
+| Mean return final | 11.07 (11.40) | 11.06 (11.45) | 10.46 (11.22) | 10.86 ± 0.35 (11.35 ± 0.12) |
+| Steps-to-success (successes only) | 28.04 (32.94) | 28.16 (32.90) | 28.34 (32.72) | **28.18 ± 0.15** (32.85 ± 0.11) |
+| Env-steps to 80% success | 61.4 M (41.0 M) | 46.1 M (41.0 M) | 61.4 M (30.7 M) | 56.3 ± 8.9 M (37.5 ± 5.9 M) |
+| Wall-clock to 80% success | 59.8 min (39.5 min) | 45.3 min (40.3 min) | 57.6 min (28.4 min) | 54.2 ± 7.8 min (36.1 ± 6.7 min) |
 
-Seed 42 run: `logs/ppo_maniskill/26_09_01_21_06_36_model_seed42_gamma0.95`
-(γ = 0.95, 2 500 iterations = 128 M env-steps, 2.07 h wall-clock, single RTX A6000,
-`--seed 42 --gamma 0.95 --total_iterations 2500 --track --wandb_group baseline_gamma0.95`).
-Eval every 100 iterations (5.12 M env-steps) through the frozen `rl.evaluation.evaluate`,
-128 episodes per mode.
+Runs — all on a single RTX A6000, γ = 0.95, 2 500 iterations = 128 M env-steps, eval
+every 100 iterations (5.12 M env-steps) through the frozen `rl.evaluation.evaluate`,
+128 episodes per mode:
 
-Supporting numbers for this seed, in case they are wanted later:
-mean episode length 30.44; `train/success_once` plateau 0.985; first det-eval ≥ 0.50 at
-30.7 M steps / 30.0 min; first det-eval ≥ 0.90 at 76.8 M steps / 74.6 min.
-Throughput was stable end-to-end (median 19.8 k steps/s, no contention step like the
-26_08_30 run), so the wall-clock column is trustworthy for this seed.
+| Seed | Run dir | Wall-clock | Invocation |
+|---|---|---|---|
+| 42 | `26_09_01_21_06_36_model_seed42_gamma0.95` | 2.07 h | `--seed 42 --gamma 0.95 --total_iterations 2500 --track` |
+| 43 | `26_09_12_12_05_32_model_seed43_gamma0.95` | 2.08 h | `--track` (seed/γ/iterations from the edited config) |
+| 44 | `26_09_12_14_33_59_model_seed44_gamma0.95` | 2.02 h | `--track` (same) |
+
+All three logged configs are **identical except `seed`** — verified field by field from
+the three `wandb/config.yaml`s, not assumed from the run-dir names. Seeds 43 and 44
+passed the seed through the config file rather than the CLI; same resulting value, but
+the CLI form is the one a run-dir name can be checked against, so prefer it in
+Peldaños 1–2. The three runs were sequential on an otherwise idle GPU and their
+throughputs agree to within 2%, so the wall-clock row is comparable across seeds.
+
+Supporting numbers:
+
+| | Seed 42 | Seed 43 | Seed 44 |
+|---|---|---|---|
+| Mean episode length (final) | 30.44 | 30.48 | 29.56 |
+| `train/success_once` plateau | 0.985 | 0.985 | 0.987 |
+| First det-eval ≥ 0.50 | 30.7 M / 30.0 min | 25.6 M / 25.1 min | 25.6 M / 23.7 min |
+| Det success sustained ≥ 0.90 | never (peaks 0.938) | never (peaks 0.922) | 107.5 M / 101.5 min |
+| Median throughput | 19.8 k steps/s | 19.6 k steps/s | 19.9 k steps/s |
+| Iterations with KL > 0.2 | 41 / 2500 | 61 / 2500 | **494 / 2500** |
+
+### What the three seeds show
+
+**1. The headline number is 0.909 ± 0.030 det success, and the ±0.030 is the number
+that matters for Peldaños 1–2.** Any visual-policy or SwiftTD-critic result must clear
+roughly 2× that seed spread before it means anything at n = 3. Concretely: the exit
+criterion of Peldaño 1 ("≥70–80% of baseline") is 0.64–0.73 det success, and a
+difference of less than ~0.06 between two 3-seed arms is not a difference.
+
+**2. Deterministic mode is far more seed-variable than stochastic mode** — 0.030 vs
+0.005 std, a 6× gap, on the same three runs. The sampled policy lands at 0.944 ± 0.005
+on every seed while the policy mean ranges 0.891–0.944. The σ = 0.301 action noise is
+evidently smoothing over a seed-dependent brittleness in the mean action. Det stays the
+headline (it is what you deploy and what the literature reports), but **report both, and
+expect the det column to carry most of the seed noise in later stages too.**
+
+**3. Steps-to-success is the tightest metric on the board** — 28.18 ± 0.15 det, a 0.5%
+spread, versus 3.3% for success rate and 16% for env-steps-to-80%. If Peldaño 2 needs a
+sensitive quality axis, this is it. Note it measures only the successes, so it must
+always be read next to the success rate: a policy that succeeds rarely but quickly would
+score well here alone.
+
+**4. Env-steps-to-80% remains the blunt row** (±8.9 M, 16%). Seed 43 crossed 15.4 M
+steps earlier than the other two and still finished level, so crossing sooner did not
+predict ending higher even inside the baseline. Treat sample-efficiency claims from
+three seeds with suspicion unless the effect is large.
+
+### Two anomalies on seed 44, recorded rather than smoothed over
+
+**The 80% crossing needed the "sustained" rule.** Seed 44 first touched ≥ 0.80 det at
+46.1 M steps, fell back to 0.797 at 56.3 M, and only held from 61.4 M on. The frozen
+definition (first eval that is ≥ 0.80 *and stays* ≥ 0.80) gives 61.4 M — 15.4 M later
+than the naive first-touch reading. The rule earned its keep on the first seed that
+tested it; keep it.
+
+**Seed 44 spent ~1 000 iterations in a high-KL regime.** 494 iterations exceeded
+KL > 0.2, against 41 and 61 for the other two seeds, concentrated in iterations
+1 000–2 000 (up to 159 of any 250). Three things to note: the adaptive-LR damping in
+`adjust_learning_rate` is **inert in this config** (`min_lr = max_lr = 3e-4`, and the
+logged learning rate is a flat 3e-4 on all three runs), so nothing was pushing back;
+value loss and actor grad norms stayed in family (median 0.116 / 4.54 vs 0.105 / 4.33
+on seed 42); and the run nonetheless produced the *best* final success of the three.
+So this is a seed-level difference in the optimisation path, not an instability that
+cost anything — but it is the one knob that would damp it, and it is switched off.
+Worth remembering if a later stage trains less stably.
+
+**One caveat on seed 44's plateau.** Its det curve was still climbing at cutoff: the
+last 5-eval window averages 0.944 against 0.895 for the preceding window (+0.048, ≈ 2.9σ
+on the eval noise), while seeds 42 and 43 were flat-to-falling (−0.030, −0.016) over the
+same span. Seed 44 is both the high seed and the one that had not settled, so the
+0.909 mean may be a slight underestimate and the ±0.030 a slight overestimate. Not worth
+re-running 2 500 iterations to chase — but if Peldaño 2 ever needs a tighter baseline,
+extending seed 44 is the cheapest place to get it.
 
 ### Two definitions this table adds (freeze them with the rest)
 
@@ -245,11 +319,6 @@ policy accrues reward for fewer steps and scores a *lower* return: this run's re
 falls monotonically from 20.7 to 11.1 while success rises from 0.00 to 0.89. Mean
 return is therefore **not** a quality axis to compare stages on — success rate and
 steps-to-success are. It is kept in the table as a sanity check, not as a headline.
-
-**Wall-clock caveat.** The 26_08_30 run's throughput jumped 5× mid-run
-(13.36 → 2.67 s/iter at ~iter 392) from GPU contention. Wall-clock is a primary
-axis for the SwiftTD comparison, so baseline runs must have the GPU to
-themselves. This is why the γ pilot runs its arms sequentially.
 
 **Wall-clock caveat.** The 26_08_30 run's throughput jumped 5× mid-run
 (13.36 → 2.67 s/iter at ~iter 392) from GPU contention. Wall-clock is a primary
