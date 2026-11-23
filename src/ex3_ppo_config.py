@@ -68,3 +68,41 @@ PPO_MANISKILL_PARAMETERS = {
     # (EVAL_SEED_BASE, EVAL_ACTION_SEED, DEFAULT_N_EVAL_EPISODES); see PROTOCOL.md.
     "num_eval_envs": 128,       # parallel eval envs
 }
+
+
+# Step 2 of docs/2026-10-06_superquadric-grasping-plan.md: Franka PickCube on
+# Genesis (envs/genesis_pick_cube.py), ground-truth state. Same PPO recipe as the
+# frozen SO100 baseline above, so only the robot and the simulator change.
+PPO_GENESIS_FRANKA_PARAMETERS = {
+    "seed": 42,
+    "env_id": "FrankaPickCube-Genesis",
+    "hidden_sizes": [256, 256, 128],
+    "num_envs": 1024,
+    "num_steps": 50,
+    "total_iterations": 500,  # det success saturates by ~100; the step-2 baseline stops here
+    "mini_batch_size": 1600,
+    "n_epochs": 8,
+    "gamma": 0.95,
+    "gae_lambda": 0.9,
+    "surrogate_loss_coeff": 1.0,
+    "value_loss_coeff": 0.5,
+    "entropy_coeff": 0.0,
+    "clip_ratio": 0.2,
+    "learning_rate": 3e-4,
+    "target_kl": 0.01,
+    "min_lr": 3e-4,
+    "max_lr": 3e-4,
+    "max_grad_norm": 0.5,
+    "save_interval": 100,
+    "eval_interval": 100,
+    "num_eval_envs": 128,
+}
+
+# Stage S1 of the drill plan: HANDAL drill pick-and-place, 150-step episodes, 45-D state + 16 SuperDec tokens.
+PPO_GENESIS_DRILL_PARAMETERS = {
+    **PPO_GENESIS_FRANKA_PARAMETERS,
+    "env_id": "FrankaPlaceDrill-Genesis",
+    "total_iterations": 1000,
+    "eval_interval": 50,
+    "token_spec": {"n_tokens": 16, "token_dim": 18},
+}

@@ -324,3 +324,154 @@ steps-to-success are. It is kept in the table as a sanity check, not as a headli
 (13.36 → 2.67 s/iter at ~iter 392) from GPU contention. Wall-clock is a primary
 axis for the SwiftTD comparison, so baseline runs must have the GPU to
 themselves. This is why the γ pilot runs its arms sequentially.
+
+---
+
+# Step 2 — Franka PickCube on Genesis (re-frozen 2026-10-08)
+
+Step 2 of `docs/2026-10-06_superquadric-grasping-plan.md` (visual_grasping repo): the
+same task and PPO recipe as above, moved to a Franka Panda in Genesis. Everything above
+stays valid for `PickCubeSO100-v1`; this section is the instrument for every later step
+of the superquadric plan.
+
+Status: **closed 2026-10-08.** Protocol frozen, noise floor 0, 3-seed baseline measured
+(seeds 42/43/44, one RTX 2080 Ti each). **Budget: 500 iterations (25.6 M env-steps)**, cut
+from 2 500 once det success saturated; the runs were stopped after their `iter_500.pt`
+(the logs run 10–17 iterations past 500, with no checkpoint).
+
+## Environment
+
+| Field | Value |
+|---|---|
+| Task | `FrankaPickCube-Genesis` — `envs/genesis_pick_cube.py`, a port of ManiSkill `PickCube-v1` with its Panda config |
+| Simulator | Genesis 1.4.3, 100 Hz physics (`dt` 0.01, 5 steps per action), elliptic friction cone, robot self-collision on |
+| Robot | Franka Panda + Hand, Genesis `xml/franka_emika_panda/panda.xml`, base at the world origin, gravity compensated |
+| Arm PD | MJCF gains: kp 4500/4500/3500/3500/2000/2000/2000, kv = kp/10, torque ±87 (joints 1–4) / ±12 (5–7) N·m |
+| Finger PD | kp 2000, kv 100, force ±20 N (step 1 spike: pure force control tunnels) |
+| Control | 8-D in [−1, 1] at 20 Hz: 7 arm deltas × 0.1 rad added to the **current** joint positions (clamped to limits); 1 delta × 0.01 m added to the current half-width, applied to both fingers (target clamped to [−0.01, 0.04] m) |
+| Reward | ManiSkill PickCube `normalized_dense` (reach + grasped + place·grasped + static·placed; 5 on success; ÷5) |
+| `max_episode_steps` | 50 (2.5 s) |
+| Eval env | terminate on success, auto-reset, metrics recorded — same contract as `ManiSkillVectorEnv(auto_reset=True, ignore_terminations=False, record_metrics=True)` |
+| Train env | `ignore_terminations=True`, same reason as above |
+
+Task constants (ManiSkill Panda config): cube 4 cm, 64 g (ρ = 1000); cube xy uniform in
+±0.1 m around the TCP's rest xy (0.615, 0), random yaw; goal xy in the same square, goal z
+uniform in [0.02, 0.32] m; `goal_thresh` 0.025 m; rest pose
+[0, π/8, 0, −5π/8, 0, 3π/4, π/4] + N(0, 0.02²), fingers open; success = cube within
+`goal_thresh` of the goal **and** every arm joint |q̇| ≤ 0.2 rad/s; grasped = both fingers
+pushed open by the cube with ≥ 0.5 N within 85° of the opening direction (ManiSkill's
+`Panda.is_grasping`, from pairwise finger–cube contacts).
+
+## Frozen constants
+
+Unchanged: `rl/evaluation.py` is byte-identical, so `EVAL_SEED_BASE` 90 000,
+`EVAL_ACTION_SEED` 90 017, `DEFAULT_N_EVAL_EPISODES` 128 over 128 eval envs, the σ floor,
+the metric definitions, the dual mode and the "steps to 80%" definition all carry over.
+**"Final" changes: it is the single eval at iteration 500**, not the mean of the last 5
+(with eval every 100 iterations those would span 100–500, transient included). PPO recipe:
+`PPO_GENESIS_FRANKA_PARAMETERS`, identical to the frozen SO100
+recipe (γ 0.95, λ 0.9, 1024 envs × 50 steps, 8 epochs × 32 minibatches, lr 3e-4 constant),
+except the budget: 500 iterations. The LR is constant, so stopping at 500 is the same run
+as launching with `--total_iterations 500`.
+
+## Observation (45-D, ground-truth state)
+
+Positions in the robot base frame (= world), quaternions wxyz.
+
+| Slice | Field | dims | Note |
+|---|---|---|---|
+| 0:7 | arm `q` | 7 | |
+| 7:14 | arm `q̇` | 7 | |
+| 14 | gripper width | 1 | sum of the finger joints |
+| 15:22 | τ_ext / torque limit | 7 | generalized constraint (contact + limit) torque on the arm joints, ÷ (87,87,87,87,12,12,12); 0 on the reset step |
+| 22:29 | TCP pose | 7 | hand + 0.1034 m along its z |
+| 29:32 | goal position | 3 | task specification, as before |
+| 32:39 | cube pose | 7 | body orientation (absolute) |
+| 39:42 | TCP → cube | 3 | |
+| 42:45 | cube → goal | 3 | |
+
+Changes against the SO100 36-D state, all from the plan: **`is_grasped` is gone** (it is
+privileged; it still shapes the reward), **τ_ext and gripper width are added** (the real
+Franka reports both). The cube's rotation is absolute here; the plan's object frame
+(rotation since reset, shape in the tokens) arrives with the object tokens in step 4 and
+carries the same information for a single box.
+
+## Reproducibility
+
+- `reset(options={"reconfigure": True})` is a plain full reset: Genesis resets are
+  history-free (step 1 spike), so no scene rebuild is needed.
+- Episode draws: one fixed-size draw for every env per reset event from a generator
+  seeded by `reset(seed=...)`, so the stream does not depend on which envs reset.
+- **Noise floor: 0.** `iter_100.pt` (seed 42) scored 5 times in a fresh process: per-episode
+  returns bit-identical in both modes, and equal to the in-training eval of the same
+  checkpoint (det 0.992, stoch 0.453). Unlike ManiSkill, partial auto-resets do not perturb
+  the other envs.
+
+## Throughput (RTX 2080 Ti, 1 024 envs, one run per GPU)
+
+~8 k env-steps/s at the start, falling to ~3.5–4 k once the policy grasps: carrying the
+cube is ~10× costlier per physics step than free motion (multi-contact on the finger
+pads). ≈ 14 s/iteration, ≈ 2 h per 500-iteration seed, 1.6 GB of GPU memory. Measured
+alternatives, not adopted because they cost fidelity: multi-contact off (2.1× faster, but
+a resting cube rocks up to 3.5 mm / 3.2° in 0.55 s, against 0.1 mm / 0.04° with it on);
+self-collision off (1.45×). Scripted IK expert through the 8-D action space: 0.97–0.98
+success, so the action bounds, grasp detection and success are consistent
+(`scripts/check_genesis_pick_cube.py`).
+
+## Learning curves (3 seeds, frozen protocol, 128 episodes per mode)
+
+| Iteration (env-steps) | det success | stoch success | det steps-to-success |
+|---|---|---|---|
+| 100 (5.1 M) | 0.992 / 1.000 / 1.000 | 0.453 / 0.617 / 0.586 | 26.2 / 20.9 / 20.8 |
+| 200 (10.2 M) | 1.000 / 1.000 / 1.000 | 0.766 / 0.719 / 0.766 | 18.7 / 17.5 / 17.9 |
+| 300 (15.4 M) | 1.000 / 1.000 / 1.000 | 0.852 / 0.844 / 0.828 | 18.6 / 18.0 / 17.8 |
+| 400 (20.5 M) | 1.000 / 1.000 / 1.000 | 0.828 / 0.820 / 0.867 | 18.2 / 17.9 / 18.2 |
+| 500 (25.6 M) | 1.000 / 1.000 / 1.000 | 0.789 / 0.812 / 0.836 | 18.2 / 17.7 / 18.4 |
+
+Deterministic success saturates by 5 M env-steps (the SO100 baseline needed ~56 M to
+reach 0.80), so on this task **steps-to-success and the stochastic column are the
+discriminating metrics**; det success only says whether a later step breaks the task.
+
+**The det/stoch gap is the static condition.** On `iter_200.pt` (seed 42), 50-step
+rollouts: the cube reaches the goal in 100% (det) vs 89% (stoch) of episodes, but while
+it is there the arm satisfies |q̇| ≤ 0.2 rad/s on 87% (det) vs 9.5% (stoch) of steps
+(median max |q̇| 0.17 vs 0.34 rad/s). The σ = 0.301 floor on a 0.1 rad action scale is
+±0.03 rad of noise per 50 ms step, which the stiff arm PD turns into joint velocity.
+
+## Reference table — Franka privileged baseline, 3 seeds (FROZEN)
+
+**The upper bound for every later step of the superquadric plan.** "Final" = the eval at
+iteration 500. Headline = deterministic; stochastic in parentheses. Std over seeds (ddof 1).
+
+| Metric | Seed 42 | Seed 43 | Seed 44 | Mean ± std |
+|---|---|---|---|---|
+| Success rate final | 1.000 (0.789) | 1.000 (0.812) | 1.000 (0.836) | **1.000 ± 0.000** (0.813 ± 0.023) |
+| Mean return final | 7.16 (12.42) | 6.89 (12.52) | 7.20 (12.64) | 7.08 ± 0.17 (12.52 ± 0.11) |
+| Steps-to-success (successes only) | 18.18 (28.64) | 17.73 (27.38) | 18.39 (28.05) | **18.10 ± 0.34** (28.02 ± 0.63) |
+| Env-steps to 80% success | ≤ 5.1 M (never) | ≤ 5.1 M (15.4 M) | ≤ 5.1 M (15.4 M) | ≤ 5.1 M (2 of 3 seeds) |
+| Wall-clock to 80% success | 26.2 min (never) | 28.2 min (69.2 min) | 26.3 min (74.0 min) | 26.9 ± 1.1 min |
+
+Runs (`logs/ppo_genesis/`, invocation `--seed S`, defaults otherwise):
+
+| Seed | Run dir | Wall-clock to iter 500 | Median throughput | `train/success_once` (iters 401–500) | Iterations with KL > 0.2 |
+|---|---|---|---|---|---|
+| 42 | `26_10_08_13_19_49_franka_seed42_gamma0.95` | 1.82 h | 3.98 k steps/s | 0.935 | 0 (max 0.053) |
+| 43 | `26_10_08_13_19_49_franka_seed43_gamma0.95` | 1.71 h | 4.57 k steps/s | 0.932 | 0 (max 0.045) |
+| 44 | `26_10_08_13_19_49_franka_seed44_gamma0.95` | 1.95 h | 3.69 k steps/s | 0.922 | 0 (max 0.135) |
+
+The three runs shared the machine (GPUs 0–2 at once, plus checks on GPU 3), so wall-clock
+is comparable within this table only roughly (median throughput spreads 24%).
+
+### What the three seeds show
+
+- **Det success is saturated (1.000 on every seed from iteration 200).** For later steps
+  it is a pass/fail signal: any drop below 1.000 means the change broke something.
+- **Det steps-to-success is the sensitive axis:** 18.10 ± 0.34 (1.9% spread), flat from
+  iteration 200 on. It is the first metric to read when comparing later steps.
+- **The stochastic column is still moving:** it peaks at 300–400 and dips at 500 on two
+  seeds (seed 42: 0.852 → 0.789). The ±0.023 seed spread is about the size of the
+  checkpoint-to-checkpoint swing, so compare stochastic numbers only at differences well
+  above ~0.05. Under the sustained-crossing rule seed 42 never holds ≥ 0.80 stochastic,
+  because of that last-point dip.
+- **Training is calm:** no iteration with KL > 0.2 on any seed (the SO100 runs had
+  41–494).

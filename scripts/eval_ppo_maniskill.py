@@ -22,6 +22,7 @@ from mani_skill.utils.wrappers.flatten import FlattenActionSpaceWrapper
 from mani_skill.utils.wrappers.record import RecordEpisode
 from mani_skill.vector.wrappers.gymnasium import ManiSkillVectorEnv
 
+from envs.object_perception import make_env
 from src.ex3_ppo import PPOAgent
 from src.ex3_ppo_config import PPO_MANISKILL_PARAMETERS
 from rl.common import set_seed
@@ -129,19 +130,10 @@ def build_agent(config, obs_dim, act_dim, device, model_path):
     return agent
 
 
-def run_quantitative(config, model_path, device, num_episodes):
+def run_quantitative(config, model_path, device, num_episodes, perception=False):
     """Score a checkpoint with the frozen protocol (parallel envs, fixed seeds)."""
     sim_backend = "physx_cuda" if device.type == "cuda" else "physx_cpu"
-    env = gym.make(
-        config["env_id"],
-        num_envs=config["num_eval_envs"],
-        obs_mode=config["obs_mode"],
-        control_mode=config["control_mode"],
-        reward_mode=config["reward_mode"],
-        sim_backend=sim_backend,
-    )
-    if isinstance(env.action_space, gym.spaces.Dict):
-        env = FlattenActionSpaceWrapper(env)
+    env = make_env(config, config["num_eval_envs"], sim_backend, perception=perception)
     env = ManiSkillVectorEnv(
         env, auto_reset=True, ignore_terminations=False, record_metrics=True
     )
@@ -215,6 +207,11 @@ def main():
         default=1,
         help="Number of leading evaluation episodes to record when --record_video is set.",
     )
+    parser.add_argument(
+        "--perception",
+        action="store_true",
+        help="Score through the ObjectPerceptionWrapper (envs/object_perception.py).",
+    )
     args = parser.parse_args()
 
     if args.play and args.record_video:
@@ -241,7 +238,7 @@ def main():
     # seeds) shared with training. --play / --record_video keep the single-env
     # sequential path below for viewer/video playback.
     if not args.play and not args.record_video:
-        run_quantitative(config, model_path, device, args.num_eval_episodes)
+        run_quantitative(config, model_path, device, args.num_eval_episodes, args.perception)
         return
 
     if args.play:

@@ -9,7 +9,6 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import gymnasium as gym
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
@@ -17,9 +16,9 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 sys.path.append(str(ROOT_DIR))
 
 import mani_skill.envs  # noqa: F401  (registers ManiSkill tasks with gym)
-from mani_skill.utils.wrappers.flatten import FlattenActionSpaceWrapper
 from mani_skill.vector.wrappers.gymnasium import ManiSkillVectorEnv
 
+from envs.object_perception import make_env
 from src.ex3_ppo import PPOAgent
 from src.ex3_ppo_config import PPO_MANISKILL_PARAMETERS
 from rl.buffers import VecRolloutBuffer
@@ -53,16 +52,7 @@ def make_vec_env(config, num_envs, sim_backend, ignore_terminations=True):
     extrapolation lands near 3.0 -- barely above the 2.65 stall. Measured on
     this task it stayed at ~1% success while this setting reached ~30%.
     """
-    env = gym.make(
-        config["env_id"],
-        num_envs=num_envs,
-        obs_mode=config["obs_mode"],
-        control_mode=config["control_mode"],
-        reward_mode=config["reward_mode"],
-        sim_backend=sim_backend,
-    )
-    if isinstance(env.action_space, gym.spaces.Dict):
-        env = FlattenActionSpaceWrapper(env)
+    env = make_env(config, num_envs, sim_backend)
     return ManiSkillVectorEnv(
         env,
         auto_reset=True,

@@ -32,8 +32,8 @@ cv2.imwrite('logs/genesis/depth.png', depth)
 cv2.imwrite('logs/genesis/segmentation.png', segmentation)
 cv2.imwrite('logs/genesis/normal.png', normal)
 
-# start camera recording. Once this is started, all the rgb images rendered will be recorded internally
-cam.start_recording()
+# start camera recording. Genesis >=1.4 renders and encodes a frame on each scene.step() by itself
+cam.start_recording(save_to_filename='logs/genesis/video.mp4', fps=60)
 
 for i in range(120):
     scene.step()
@@ -43,8 +43,6 @@ for i in range(120):
         pos    = (3.0 * np.sin(i / 60), 3.0 * np.cos(i / 60), 2.5),
         lookat = (0, 0, 0.5),
     )
-    
-    cam.render()
 
-# stop recording and save video. If `filename` is not specified, a name will be auto-generated using the caller file name.
-cam.stop_recording(save_to_filename='logs/genesis/video.mp4', fps=60)
+# finalize the video file named in start_recording
+cam.stop_recording()

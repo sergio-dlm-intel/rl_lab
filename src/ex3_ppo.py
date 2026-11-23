@@ -65,6 +65,7 @@ class PPOAgent:
         min_lr: float = 1.0e-5,
         max_lr: float = 1.0e-3,
         device: torch.device = torch.device("cpu"),
+        token_spec=None,
     ):
         self.n_steps = n_steps
         self.mini_batch_size = mini_batch_size
@@ -82,8 +83,8 @@ class PPOAgent:
         self.max_lr = max_lr
         self.device = device
 
-        self.actor = GaussianActor(obs_dim, act_dim, hidden_sizes).to(self.device)
-        self.critic = ValueNet(obs_dim, hidden_sizes).to(self.device)
+        self.actor = GaussianActor(obs_dim, act_dim, hidden_sizes, token_spec).to(self.device)
+        self.critic = ValueNet(obs_dim, hidden_sizes, token_spec).to(self.device)
 
         # Combined optimizer for actor and critic
         self.optimizer = optim.Adam(

@@ -42,14 +42,46 @@ def build_mlp(
     return nn.Sequential(*layers)
 
 
+class TokenMLP(nn.Module):
+    """
+    MLP on [state, pooled tokens] for observations laid out as state followed by n_tokens x token_dim.
+
+    Each token is embedded by one linear layer and mixed by self-attention without slot positions, then
+    mean-pooled, so the output does not depend on the slot order (SuperDec's slots carry no identity).
+    """
+
+    def __init__(self, obs_dim, hidden_sizes, output_dim, n_tokens, token_dim, embed_dim=64, n_layers=2, n_heads=4):
+        super().__init__()
+        self.n_tokens, self.token_dim = n_tokens, token_dim
+        self.state_dim = obs_dim - n_tokens * token_dim
+        self.embed = nn.Linear(token_dim, embed_dim)
+        layer = nn.TransformerEncoderLayer(
+            embed_dim, n_heads, dim_feedforward=2 * embed_dim, dropout=0.0, batch_first=True
+        )
+        self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+        self.head = build_mlp(self.state_dim + embed_dim, hidden_sizes, output_dim)
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        tokens = obs[..., self.state_dim :].unflatten(-1, (self.n_tokens, self.token_dim))
+        pooled = self.encoder(self.embed(tokens)).mean(-2)
+        return self.head(torch.cat([obs[..., : self.state_dim], pooled], -1))
+
+
+def build_net(obs_dim, hidden_sizes, output_dim, token_spec=None):
+    """Plain MLP, or a TokenMLP when token_spec = {"n_tokens": ..., "token_dim": ...} is given."""
+    if token_spec is None:
+        return build_mlp(obs_dim, hidden_sizes, output_dim)
+    return TokenMLP(obs_dim, hidden_sizes, output_dim, **token_spec)
+
+
 class ValueNet(nn.Module):
     """
     State-value network V(s), used by PPO.
     """
 
-    def __init__(self, obs_dim: int, hidden_sizes: Sequence[int]):
+    def __init__(self, obs_dim: int, hidden_sizes: Sequence[int], token_spec=None):
         super().__init__()
-        self.net = build_mlp(obs_dim, hidden_sizes, 1)
+        self.net = build_net(obs_dim, hidden_sizes, 1, token_spec)
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         return self.net(obs).squeeze(-1)
@@ -106,9 +138,9 @@ class GaussianActor(nn.Module):
     def entropy(self):
         return self.distribution.entropy().sum(dim=-1)
 
-    def __init__(self, obs_dim: int, act_dim: int, hidden_sizes: Sequence[int]):
+    def __init__(self, obs_dim: int, act_dim: int, hidden_sizes: Sequence[int], token_spec=None):
         super().__init__()
-        self.mu_net = build_mlp(obs_dim, hidden_sizes, act_dim)
+        self.mu_net = build_net(obs_dim, hidden_sizes, act_dim, token_spec)
         self.log_std = nn.Parameter(torch.full((act_dim,), -1.0, dtype=torch.float32))
         self.distribution = None
 
