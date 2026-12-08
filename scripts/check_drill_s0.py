@@ -18,14 +18,12 @@ import argparse
 import json
 import math
 import os
-import sys
 from pathlib import Path
 
 # quadrants imports pip, after which setuptools' distutils shim breaks `import torch._dynamo`
 os.environ.setdefault("QD_MANYLINUX2014_OK", "1")
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.append(str(ROOT_DIR))
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -37,7 +35,8 @@ import genesis as gs  # noqa: E402
 from genesis.utils import geom as gu  # noqa: E402
 from genesis.utils.video_encoder import VideoEncoder  # noqa: E402
 
-from envs.handal_asset import PAD_HALF_V, PAD_HALF_W, load_asset  # noqa: E402
+from rl_lab.envs.handal_asset import PAD_HALF_V, PAD_HALF_W, load_asset  # noqa: E402
+from rl_lab.geometry import quat_angle, quat_mul, yaw_quat  # noqa: E402
 
 CHECKS = ("collision", "settle", "grasp")
 HOME_Q = (0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785, 0.04, 0.04)
@@ -58,12 +57,7 @@ def verdict(ok):
 
 
 def quat_angle_deg(a, b):
-    return torch.rad2deg(2 * torch.acos((a * b).sum(-1).abs().clamp(max=1.0)))
-
-
-def yaw_quat(yaw):
-    z = torch.zeros_like(yaw)
-    return torch.stack([torch.cos(yaw / 2), z, z, torch.sin(yaw / 2)], -1)
+    return torch.rad2deg(quat_angle(a, b))
 
 
 def pad_width(points, center, closing):
@@ -312,7 +306,7 @@ def run_grasp(ctx, asset, args, force, video=None):
             d = d / d.norm(dim=-1, keepdim=True)
             psi = torch.atan2(d[:, 0], -d[:, 1])
             psi = torch.where(psi > math.pi / 2, psi - math.pi, torch.where(psi <= -math.pi / 2, psi + math.pi, psi))
-            hand_quat = gu.transform_quat_by_quat(ctx.down, yaw_quat(psi))
+            hand_quat = quat_mul(yaw_quat(psi), ctx.down)
             carry_dy = torch.where(c[:, 1] >= 0, -CARRY, CARRY)
         if name in ("pregrasp", "descend", "lift", "carry"):
             off = {"pregrasp": (0, PREGRASP), "descend": (0, 0.0), "lift": (0, LIFT), "carry": (1, LIFT)}[name]

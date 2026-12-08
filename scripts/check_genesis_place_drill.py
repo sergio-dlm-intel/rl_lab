@@ -1,10 +1,10 @@
 """
-Go/no-go checks for envs/genesis_place_drill.py (stage S1 of the drill plan in
+Go/no-go checks for rl_lab/envs/genesis_place_drill.py (stage S1 of the drill plan in
 docs/2026-10-06_superquadric-grasping-plan.md).
 
   scripted     an IK-scripted expert acting through the 8-D delta action space (S0's best top-down grasp per
                resting pose) solves the task, so reach, grasp detection, set-down, release and success agree
-  determinism  rl.evaluation.evaluate twice on one token policy gives identical results (noise floor 0)
+  determinism  rl_lab.rl.evaluation.evaluate twice on one token policy gives identical results (noise floor 0)
   throughput   env-steps/s of the training env under random actions, and peak GPU memory
 
     python scripts/check_genesis_place_drill.py --check all
@@ -12,24 +12,18 @@ docs/2026-10-06_superquadric-grasping-plan.md).
 
 import argparse
 import math
-import sys
 import time
-from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.append(str(ROOT_DIR))
+import cv2
+import numpy as np
+import torch
 
-from envs.genesis_pick_cube import ARM_DELTA  # noqa: E402  (sets up genesis first)
-from envs.genesis_place_drill import ACT_DIM, OBS_DIM, TOKEN_SPEC, FrankaPlaceDrillEnv  # noqa: E402
-
-import cv2  # noqa: E402
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
-from genesis.utils import geom as gu  # noqa: E402
-from genesis.utils.video_encoder import VideoEncoder  # noqa: E402
-
-from rl.evaluation import EVAL_SEED_BASE, evaluate  # noqa: E402
-from src.ex3_ppo import PPOAgent  # noqa: E402
+from rl_lab.envs.genesis_franka import ACT_DIM, ARM_DELTA
+from rl_lab.envs.genesis_place_drill import OBS_DIM, FrankaPlaceDrillEnv
+from rl_lab.geometry import quat_mul, quat_to_matrix, yaw_quat
+from rl_lab.rl.evaluation import EVAL_SEED_BASE, evaluate
+from rl_lab.rl.ppo import PPOAgent
+from rl_lab.rl.ppo_config import DRILL
 
 CHECKS = ("scripted", "determinism", "throughput")
 DOWN_QUAT = (0.0, 1.0, 0.0, 0.0)
@@ -50,16 +44,14 @@ class Expert:
     def plan(self, idx):
         """Grasp centre and hand orientation for the envs in idx, from their current object pose."""
         env = self.env
-        R = gu.quat_to_R(env.drill.get_quat()[idx])
+        R = quat_to_matrix(env.object.get_quat()[idx])
         pose = env.pose_idx[idx]
-        self.c[idx] = (R @ env.best_grasp["center_O"][pose][..., None])[..., 0] + env.drill.get_pos()[idx]
+        self.c[idx] = (R @ env.best_grasp["center_O"][pose][..., None])[..., 0] + env.object.get_pos()[idx]
         d = (R @ env.best_grasp["closing_dir_O"][pose][..., None])[..., 0]
         # hand y (closing axis) is Rz(psi) (0, -1, 0) under the top-down quaternion
         psi = torch.atan2(d[:, 0], -d[:, 1])
         psi = torch.where(psi > math.pi / 2, psi - math.pi, torch.where(psi <= -math.pi / 2, psi + math.pi, psi))
-        z = torch.zeros_like(psi)
-        yaw_q = torch.stack([torch.cos(psi / 2), z, z, torch.sin(psi / 2)], 1)
-        self.quat[idx] = gu.transform_quat_by_quat(self.down[idx], yaw_q)
+        self.quat[idx] = quat_mul(yaw_quat(psi), self.down[idx])
 
     def act(self):
         env = self.env
@@ -69,7 +61,7 @@ class Expert:
             self.plan(fresh.nonzero()[:, 0])
         tcp, _ = env.tcp_pose()
         grab = t == PHASES[2][0] - 1
-        self.offset[grab] = (tcp - env.drill.get_pos())[grab]
+        self.offset[grab] = (tcp - env.object.get_pos())[grab]
         phase = torch.bucketize(t.long(), torch.tensor([p[0] for p in PHASES], device=env.device), right=True)
         goal_tcp = env.goal_pos + self.offset
         targets = {
@@ -95,6 +87,8 @@ class Expert:
 
 
 def check_scripted(n_envs, seed, video_path=None):
+    from genesis.utils.video_encoder import VideoEncoder
+
     env = FrankaPlaceDrillEnv(n_envs, ignore_terminations=True, render_res=(320, 240) if video_path else None)
     expert = Expert(env)
     env.reset(seed=seed)
@@ -124,7 +118,7 @@ def check_scripted(n_envs, seed, video_path=None):
 
 def make_agent(device, seed):
     torch.manual_seed(seed)
-    return PPOAgent(OBS_DIM, ACT_DIM, [256, 256, 128], device=device, token_spec=TOKEN_SPEC)
+    return PPOAgent(DRILL, OBS_DIM, ACT_DIM, device)
 
 
 def check_determinism(n_envs, seed):

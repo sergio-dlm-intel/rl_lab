@@ -8,20 +8,18 @@ Writes <out>/mesh.obj, <out>/asset.json and <out>/preview.png.
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.append(str(ROOT_DIR))
-
-import matplotlib  # noqa: E402
+import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import trimesh  # noqa: E402
 
-from envs.handal_asset import PAD_HALF_V, PAD_HALF_W, prepare_asset  # noqa: E402
+from rl_lab.envs.handal_asset import PAD_HALF_V, PAD_HALF_W, prepare_asset  # noqa: E402
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
 
 
 def draw_pose(ax, mesh, pose, title):

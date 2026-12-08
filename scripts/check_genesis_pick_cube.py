@@ -1,9 +1,9 @@
 """
-Go/no-go checks for envs/genesis_pick_cube.py (step 2 of docs/2026-10-06_superquadric-grasping-plan.md).
+Go/no-go checks for rl_lab/envs/genesis_pick_cube.py (step 2 of docs/2026-10-06_superquadric-grasping-plan.md).
 
   scripted  an IK-scripted expert acting through the 8-D delta action space solves the task, so the
             action bounds, gripper, grasp detection, reward and success are consistent
-  determinism  rl.evaluation.evaluate twice on one policy gives identical results (noise floor 0)
+  determinism  rl_lab.rl.evaluation.evaluate twice on one policy gives identical results (noise floor 0)
   throughput   env-steps/s of the training env under random actions
 
     python scripts/check_genesis_pick_cube.py --check all
@@ -11,29 +11,24 @@ Go/no-go checks for envs/genesis_pick_cube.py (step 2 of docs/2026-10-06_superqu
 
 import argparse
 import math
-import sys
 import time
-from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.append(str(ROOT_DIR))
+import numpy as np
+import torch
 
-from envs.genesis_pick_cube import ARM_DELTA, FrankaPickCubeEnv  # noqa: E402  (sets up genesis first)
-
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
-from genesis.utils.geom import transform_quat_by_quat  # noqa: E402
-
-from rl.evaluation import evaluate  # noqa: E402
-from src.ex3_ppo import PPOAgent  # noqa: E402
-from src.ex3_ppo_config import PPO_GENESIS_FRANKA_PARAMETERS as CFG  # noqa: E402
+from rl_lab.envs.genesis_franka import ARM_DELTA
+from rl_lab.envs.genesis_pick_cube import FrankaPickCubeEnv
+from rl_lab.geometry import quat_mul, yaw_quat
+from rl_lab.rl.evaluation import evaluate
+from rl_lab.rl.ppo import PPOAgent
+from rl_lab.rl.ppo_config import CUBE
 
 CHECKS = ("scripted", "determinism", "throughput")
 
 
 def scripted_action(env, t, grasp_yaw):
     """Pre-grasp above the cube, descend, close, carry to the goal and hold; IK target -> joint delta action."""
-    obj = env.cube.get_pos()
+    obj = env.object.get_pos()
     if t < 12:
         target, close = obj + obj.new_tensor([0.0, 0.0, 0.08]), False
     elif t < 20:
@@ -42,11 +37,8 @@ def scripted_action(env, t, grasp_yaw):
         target, close = obj, True
     else:
         target, close = env.goal_pos, True
-    half = grasp_yaw / 2
-    zeros = torch.zeros_like(half)
-    yaw_quat = torch.stack([torch.cos(half), zeros, zeros, torch.sin(half)], 1)
-    down = obj.new_tensor([0.0, 1.0, 0.0, 0.0]).expand_as(yaw_quat)
-    quat = transform_quat_by_quat(down, yaw_quat)
+    down = obj.new_tensor([0.0, 1.0, 0.0, 0.0]).expand(len(grasp_yaw), 4)
+    quat = quat_mul(yaw_quat(grasp_yaw), down)
     q_goal = env.robot.inverse_kinematics(
         link=env._hand, pos=target, quat=quat, local_point=env._tcp_offset, max_solver_iters=50
     )
@@ -60,7 +52,7 @@ def check_scripted(n_envs, seed):
     env = FrankaPickCubeEnv(n_envs)
     env.reset(seed=seed)
     # cube yaw folded to the face closest to the hand's rest yaw (fingers close along world y at yaw 0)
-    q = env.cube.get_quat()
+    q = env.object.get_quat()
     yaw = 2 * torch.atan2(q[:, 3], q[:, 0])
     grasp_yaw = torch.remainder(yaw + math.pi / 4, math.pi / 2) - math.pi / 4
     success = torch.zeros(n_envs, dtype=torch.bool, device=env.device)
@@ -91,15 +83,7 @@ def check_scripted(n_envs, seed):
 
 def make_agent(obs_dim, act_dim, device, seed):
     torch.manual_seed(seed)
-    return PPOAgent(
-        obs_dim=obs_dim,
-        act_dim=act_dim,
-        hidden_sizes=CFG["hidden_sizes"],
-        n_steps=CFG["num_steps"] * CFG["num_envs"],
-        mini_batch_size=CFG["mini_batch_size"],
-        n_epochs=CFG["n_epochs"],
-        device=device,
-    )
+    return PPOAgent(CUBE, obs_dim, act_dim, device)
 
 
 def check_determinism(n_envs, seed, checkpoint):

@@ -27,6 +27,8 @@ import genesis as gs
 from genesis.utils import geom as gu
 from genesis.utils.video_encoder import VideoEncoder
 
+from rl_lab.geometry import quat_angle, quat_conj, quat_mul, quat_rotate
+
 CHECKS = ("hetero", "render", "lift", "reset", "dr")
 HOME_Q = (0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785, 0.04, 0.04)
 DOWN_QUAT = (0.0, 1.0, 0.0, 0.0)  # hand z down, fingers closing along world y
@@ -36,30 +38,8 @@ WORKSPACE = ((0.45, 0.6), (-0.1, 0.1))
 PHASES = (("settle", 400), ("rest", 100), ("pregrasp", 100), ("descend", 80), ("close", 50), ("lift", 150), ("hold", 200))
 
 
-def qmul(a, b):
-    aw, ax, ay, az = a.unbind(-1)
-    bw, bx, by, bz = b.unbind(-1)
-    return torch.stack(
-        [
-            aw * bw - ax * bx - ay * by - az * bz,
-            aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-        ],
-        -1,
-    )
-
-
-def qconj(q):
-    return q * q.new_tensor([1.0, -1.0, -1.0, -1.0])
-
-
-def qrot(q, v):
-    return qmul(qmul(q, torch.cat([torch.zeros_like(v[..., :1]), v], -1)), qconj(q))[..., 1:]
-
-
 def qangle_deg(a, b):
-    return torch.rad2deg(2 * torch.acos((a * b).sum(-1).abs().clamp(max=1.0)))
+    return torch.rad2deg(quat_angle(a, b))
 
 
 def verdict(ok):
@@ -408,8 +388,8 @@ def check_lift(ctx, rec):
     lifted = (p[t_end, :, 2] - p[t_rest, :, 2]) > 0.15
 
     def in_hand(t):
-        hq_inv = qconj(rec["hand_quat"][t])
-        return qrot(hq_inv, p[t] - rec["hand_pos"][t]), qmul(hq_inv, q[t])
+        hq_inv = quat_conj(rec["hand_quat"][t])
+        return quat_rotate(hq_inv, p[t] - rec["hand_pos"][t]), quat_mul(hq_inv, q[t])
 
     (r0, o0), (r1, o1) = in_hand(t_hold0), in_hand(t_end)
     slip_mm = 1e3 * (r1 - r0).norm(dim=-1)[lifted]

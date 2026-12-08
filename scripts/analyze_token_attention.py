@@ -15,29 +15,28 @@ The state's obj_pose rotation is relative to reset, so the resting pose and yaw 
 import argparse
 import json
 import math
-import sys
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.append(str(ROOT_DIR))
-
-from scripts.train_ppo_genesis import CONFIGS, build_agent, make_env  # noqa: E402
-from envs.genesis_pick_cube import SPAWN_CENTER  # noqa: E402
-from envs.genesis_place_drill import ACT_DIM, MAX_EPISODE_STEPS, N_TOKENS, OBS_DIM, STATE_DIM, TOKEN_DIM  # noqa: E402
-
-import matplotlib  # noqa: E402
+import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from rl.evaluation import EVAL_SEED_BASE, evaluate  # noqa: E402
+from rl_lab import superquadrics  # noqa: E402
+from rl_lab.envs.genesis_franka import ACT_DIM, SPAWN_CENTER  # noqa: E402
+from rl_lab.envs.genesis_place_drill import MAX_EPISODE_STEPS, N_TOKENS, OBS_DIM, STATE_DIM  # noqa: E402
+from rl_lab.envs.registry import make_env  # noqa: E402
+from rl_lab.rl.evaluation import EVAL_SEED_BASE, evaluate  # noqa: E402
+from rl_lab.rl.ppo import PPOAgent  # noqa: E402
+from rl_lab.rl.ppo_config import DRILL  # noqa: E402
+from rl_lab.superquadrics import EXIST, TOKEN_DIM, TRANSLATION  # noqa: E402
 
+ROOT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CKPT = ROOT_DIR / "logs/ppo_genesis_drill/26_10_26_11_10_47_drill_reach-surface_seed42_gamma0.98/iter_1000.pt"
 DEFAULT_OUT = ROOT_DIR / "logs/drill_s1/analysis/attention"
 OBJ_POS = slice(32, 35)
-EXIST = 17
 STATE_GROUPS = {
     "q_arm": slice(0, 7),
     "qd_arm": slice(7, 14),
@@ -66,10 +65,9 @@ def rotate_about_z(tok, center, yaw):
     """Rotate token sets (..., 16, 18) about the vertical axis through center (..., 3) by yaw (...)."""
     c, s = yaw.cos(), yaw.sin()
     z, o = torch.zeros_like(c), torch.ones_like(c)
-    Rz = torch.stack([c, -s, z, s, c, z, z, z, o], -1).unflatten(-1, (3, 3))[..., None, :, :]
-    R = Rz @ tok[..., 5:14].unflatten(-1, (3, 3))
-    t = (Rz @ (tok[..., 14:17] - center[..., None, :])[..., None])[..., 0] + center[..., None, :]
-    return torch.cat([tok[..., :5], R.flatten(-2), t, tok[..., 17:]], -1)
+    Rz = torch.stack([c, -s, z, s, c, z, z, z, o], -1).unflatten(-1, (3, 3))
+    to_center = superquadrics.transform(tok, torch.eye(3, device=tok.device).expand_as(Rz), -center)
+    return superquadrics.transform(to_center, Rz, center)
 
 
 class Ablation:
@@ -94,9 +92,9 @@ class Ablation:
             tok = rotate_about_z(tok, p, self.yaw)
         elif self.name == "fixed_ref":
             tok = self.ref.expand(tok.shape).clone()
-            tok[..., 14:17] += p[..., None, :]
+            tok[..., TRANSLATION] += p[..., None, :]
         elif self.name == "ghost_zero":
-            tok = tok * (tok[..., EXIST:] > 0.5)
+            tok = tok * superquadrics.real_mask(tok)[..., None]
         return join(state, tok)
 
 
@@ -282,8 +280,8 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    env = make_env("drill", args.num_envs, False, args.reach)
-    agent = build_agent(CONFIGS["drill"], OBS_DIM, ACT_DIM, torch.device("cuda"))
+    env = make_env("drill", args.num_envs, reach=args.reach)
+    agent = PPOAgent(DRILL, OBS_DIM, ACT_DIM, torch.device("cuda"))
     agent.load(args.ckpt)
     agent.eval_mode()
     nets = {"actor": agent.actor.mu_net, "critic": agent.critic.net}
@@ -293,7 +291,7 @@ def main():
         obs, lifted = record_rollout(agent, env)
     phase_masks = {"before_lift": ~lifted, "after_lift": lifted}
     ref = split(obs[0, 0])[1].clone()
-    ref[:, 14:17] -= obs[0, 0, OBJ_POS]
+    ref[:, TRANSLATION] -= obs[0, 0, OBJ_POS]
     ablations = {a: Ablation(a, args.num_envs, ref, obs.device) for a in ("none", *ABLATIONS)}
     summary = {"ckpt": str(args.ckpt), "n_rollout_samples": int(lifted.numel()),
                "after_lift_fraction": round(float(lifted.float().mean()), 3)}
@@ -339,7 +337,7 @@ def main():
         # B: token cache sweep at rest (no motion since reset), frame O at the spawn centre
         cache = env._token_cache.clone()
         p0 = torch.cat([cache.new_tensor(SPAWN_CENTER).expand(len(env._rest_z), 2), env._rest_z[:, None]], -1)
-        cache[..., 14:17] += p0[:, None, None]
+        cache[..., TRANSLATION] += p0[:, None, None]
         n_real = (cache[..., EXIST] > 0.5).float().sum(-1).cpu().numpy()
         flat_cache = cache.flatten(0, 1)
         sweep = {name: per_sample_attention(net, flat_cache) for name, net in nets.items()}

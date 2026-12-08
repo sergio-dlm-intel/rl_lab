@@ -1,231 +1,219 @@
 """
-Training script for PPO on the SO100 position tracking task.
+PPO on the Genesis Franka tasks: PickCube (rl_lab/envs/genesis_pick_cube.py, step 2) and drill pick-and-place
+(rl_lab/envs/genesis_place_drill.py, stage S1) of docs/2026-10-06_superquadric-grasping-plan.md.
+
+The train env ignores terminations (success keeps paying); the eval env terminates on success, as the frozen
+protocol (rl_lab/rl/evaluation.py) requires.
+
+    python scripts/train_ppo.py                                   # cube
+    python scripts/train_ppo.py --task drill --reach surface      # drill, S1
 """
 
-import sys
+import argparse
+import time
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from rl_lab.envs.registry import TASKS, make_env
+from rl_lab.rl.buffers import VecRolloutBuffer
+from rl_lab.rl.common import ensure_dir, set_seed
+from rl_lab.rl.evaluation import DEFAULT_N_EVAL_EPISODES, evaluate
+from rl_lab.rl.ppo import PPOAgent
+from rl_lab.rl.ppo_config import CONFIGS
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
-sys.path.append(str(ROOT_DIR))
-
-from envs.so100_rl_env import SO100RLEnv
-from envs.so100_mdp_utils import _SUCCESS_DIST
-from src.ex3_ppo import PPOAgent
-from src.ex3_ppo_config import PPO_PARAMETERS
-from rl.buffers import RolloutBuffer
-from rl.common import ensure_dir, set_seed
-
-
-def evaluate_policy(env, agent, num_episodes=20, seed_base=1000):
-    """
-    Evaluate on a fixed set of object/goal placements so results are
-    comparable across iterations. The env samples placements from the global
-    np.random, so we seed it per episode and restore the state afterwards to
-    leave the training RNG stream untouched.
-    """
-    returns = []
-    lengths = []
-    successes = []
-    ee_to_obj_dists  = []
-    obj_to_goal_dists = []
-
-    rng_state = np.random.get_state()
-    agent.eval_mode()
-    with torch.inference_mode():
-        for ep in range(num_episodes):
-            np.random.seed(seed_base + ep)
-            obs, _ = env.reset()
-            done = False
-            episode_return = 0.0
-            episode_length = 0
-            episode_success = False
-            ep_ee_to_obj  = []
-            ep_obj_to_goal = []
-
-            while not done:
-                obs = torch.as_tensor(obs, dtype=torch.float, device=agent.device).unsqueeze(0)
-                action = agent.predict_action(obs)
-                next_obs, reward, terminated, truncated, info = env.step(action.cpu().numpy().squeeze(0))
-
-                obs = next_obs
-                episode_return += reward
-                episode_length += 1
-                done = terminated or truncated
-                ep_ee_to_obj.append(info["ee_to_obj_dist"])
-                ep_obj_to_goal.append(info["obj_to_goal_dist"])
-                episode_success |= info["obj_to_goal_dist"] < _SUCCESS_DIST
-
-            returns.append(float(episode_return))
-            lengths.append(int(episode_length))
-            successes.append(float(episode_success))
-            ee_to_obj_dists.append(float(np.mean(ep_ee_to_obj)))
-            obj_to_goal_dists.append(float(np.mean(ep_obj_to_goal)))
-    np.random.set_state(rng_state)
-
-    return (
-        float(np.mean(returns)),
-        float(np.mean(lengths)),
-        float(np.mean(successes)),
-        float(np.mean(ee_to_obj_dists)),
-        float(np.mean(obj_to_goal_dists)),
-    )
+LOG_DIRS = {"cube": ROOT_DIR / "logs" / "ppo_genesis", "drill": ROOT_DIR / "logs" / "ppo_genesis_drill"}
 
 
 def main():
-    config = PPO_PARAMETERS
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--task", choices=TASKS, default="cube")
+    parser.add_argument("--reach", choices=("surface", "grasp"), default="surface",
+                        help="drill reach reward: TCP to the nearest superquadric surface, or to the nearest feasible grasp")
+    parser.add_argument("--resume", default=None, metavar="CHECKPOINT", help="continue from this checkpoint, in its run dir")
+    parser.add_argument("--seed", type=int, default=None, help="overrides the config; embedded in the run dir name")
+    parser.add_argument("--total_iterations", type=int, default=None)
+    parser.add_argument("--gamma", type=float, default=None, help="overrides the config; embedded in the run dir name")
+    parser.add_argument("--num_envs", type=int, default=None, help="overrides the config (smoke tests)")
+    parser.add_argument("--track", action="store_true", help="also log to Weights & Biases")
+    parser.add_argument("--wandb_project", type=str, default="visual-grasping")
+    parser.add_argument("--wandb_entity", type=str, default=None)
+    parser.add_argument("--wandb_group", type=str, default=None, help="same group for the seeds of one experiment")
+    args = parser.parse_args()
 
-    seed = config["seed"]
-    total_iterations = config["total_iterations"]
-    n_steps = config["n_steps"]
-    gamma = config["gamma"]
-    gae_lambda = config["gae_lambda"]
-    save_interval = config["save_interval"]
-    eval_interval = config["eval_interval"]
-    eval_episodes = config["eval_episodes"]
+    overrides = {k: getattr(args, k) for k in ("seed", "total_iterations", "gamma", "num_envs") if getattr(args, k) is not None}
+    config = replace(CONFIGS[args.task], **overrides)
+    seed, num_envs, num_steps = config.seed, config.num_envs, config.num_steps
+    total_iterations, gamma = config.total_iterations, config.gamma
 
     set_seed(seed)
+    device = torch.device("cuda")
+    print(f"Using device: cuda ({torch.cuda.get_device_name(0)})")
 
-    device = "cpu" #torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-    if device == "cuda" and torch.cuda.is_available():
-        print(f"GPU name: {torch.cuda.get_device_name(0)}")
+    env = make_env(args.task, num_envs, ignore_terminations=True, reach=args.reach)
+    eval_env = make_env(args.task, config.num_eval_envs, reach=args.reach)
+    obs_dim = env.single_observation_space.shape[0]
+    act_dim = env.single_action_space.shape[0]
+    print(f"env={config.env_id} num_envs={num_envs} obs_dim={obs_dim} act_dim={act_dim}")
 
-    xml_path = ROOT_DIR / "assets" / "mujoco" / "so100_pos_ctrl.xml"
-    env = SO100RLEnv(xml_path=xml_path, render_mode=None)
-    eval_env = SO100RLEnv(xml_path=xml_path, render_mode=None)
-
-    agent = PPOAgent(
-        obs_dim=env.state_dim,
-        act_dim=env.action_dim,
-        hidden_sizes=config["hidden_sizes"],
-        n_steps=n_steps,
-        mini_batch_size=config["mini_batch_size"],
-        n_epochs=config["n_epochs"],
+    agent = PPOAgent(config, obs_dim, act_dim, device)
+    buffer = VecRolloutBuffer(
+        obs_dim=obs_dim,
+        act_dim=act_dim,
+        num_steps=num_steps,
+        num_envs=num_envs,
         gamma=gamma,
-        gae_lambda=gae_lambda,
-        surrogate_loss_coeff=config["surrogate_loss_coeff"],
-        value_loss_coeff=config["value_loss_coeff"],
-        entropy_coeff=config["entropy_coeff"],
-        clip_ratio=config["clip_ratio"],
-        learning_rate=config["learning_rate"],
-        target_kl=config["target_kl"],
-        max_grad_norm=config["max_grad_norm"],
+        gae_lambda=config.gae_lambda,
         device=device,
     )
 
-    buffer = RolloutBuffer(
-        obs_dim=env.state_dim,
-        act_dim=env.action_dim,
-        size=n_steps,
-        gamma=gamma,
-        gae_lambda=gae_lambda,
-        device=device,
-    )
+    start_iteration = 0
+    if args.resume is not None:
+        checkpoint_path = Path(args.resume).expanduser().resolve()
+        start_iteration = agent.load(str(checkpoint_path))
+        set_seed(seed + start_iteration)
+        run_dir = checkpoint_path.parent
+        print(f"Resuming from {checkpoint_path} at iteration {start_iteration}")
+    else:
+        run_name = datetime.now().strftime("%y_%m_%d_%H_%M_%S") + ("_franka" if args.task == "cube" else f"_drill_reach-{args.reach}")
+        run_dir = ensure_dir(LOG_DIRS[args.task] / f"{run_name}_seed{seed}_gamma{gamma:g}")
 
-    log_dir = ROOT_DIR / "logs" / "ppo"
-    run_name = datetime.now().strftime("%y_%m_%d_%H_%M_%S_model")
-    run_dir = ensure_dir(log_dir / run_name)
     writer = SummaryWriter(log_dir=run_dir)
+    if args.track:
+        import wandb
 
-    obs, _ = env.reset()
-    obs = torch.as_tensor(obs, dtype=torch.float, device=device).unsqueeze(0)
-    done = False
-    
+        wandb.init(
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            group=args.wandb_group,
+            name=run_dir.name,
+            id=run_dir.name,
+            resume="allow",
+            config={**asdict(config), "task": args.task, "reach": args.reach},
+            dir=str(run_dir),
+        )
+        wandb.define_metric("env_step")
+        wandb.define_metric("wall_time_s")
+        wandb.define_metric("*", step_metric="env_step")
 
-    for it in range(total_iterations):
+    cumulative_wall_time = 0.0
+    obs, _ = env.reset(seed=seed + start_iteration)
+
+    for it in range(start_iteration, total_iterations):
         agent.train_mode()
+        iter_start = time.time()
+        ep_returns, ep_successes = [], []
+        ep_stages = {"lifted_once": [], "set_down": []}
+        n_sim_errors = 0
+
         with torch.inference_mode():
-            for _ in range(n_steps):
-                if done:
-                    obs, _ = env.reset()
-                    obs = torch.as_tensor(obs, dtype=torch.float, device=device).unsqueeze(0)
-
+            for _ in range(num_steps):
                 action_raw, action_env, value, logp, mu, std = agent.select_action(obs)
-                next_obs, reward, terminated, timeout, info = env.step(action_env.cpu().numpy().squeeze(0))
-
-                next_obs = torch.as_tensor(next_obs, dtype=torch.float, device=device).unsqueeze(0)
-                done = terminated or timeout
-
-                if timeout:
-                    # bootstrap value at the end of trajectory
-                    reward += gamma * agent.critic(next_obs).item()
-
-                buffer.store(
-                    obs=obs,
-                    act=action_raw,
-                    rew=reward,
-                    done=done,
-                    val=value,
-                    logp=logp,
-                    mu=mu,
-                    std=std
-                )
-
+                next_obs, reward, terminated, truncated, infos = env.step(action_env)
+                n_sim_errors += int(infos["final_info"]["sim_error"].sum()) if "final_info" in infos else 0
+                done = terminated | truncated
+                buffer.store(obs=obs, act=action_raw, rew=reward, done=done, val=value, logp=logp, mu=mu, std=std)
+                if "final_observation" in infos:
+                    buffer.set_final_values(done, agent.critic(infos["final_observation"][done]))
+                    episode = infos["final_info"]["episode"]
+                    ep_returns.extend(episode["return"][done].tolist())
+                    ep_successes.extend(episode["success_once"][done].float().tolist())
+                    for key, values in ep_stages.items():
+                        if key in infos["final_info"]:
+                            values.extend(infos["final_info"][key][done].float().tolist())
                 obs = next_obs
 
-            last_val = agent.critic(obs).item()
-            buffer.compute_returns(last_val)
-            rollout_batch = buffer.get(device=device)
-
-        stats = agent.update(rollout_batch)
+        with torch.no_grad():
+            buffer.compute_returns(agent.critic(obs).view(-1))
+        stats = agent.update(buffer.get(device=device))
         iteration = it + 1
+        global_step = num_steps * num_envs * iteration
+        sps = int(num_steps * num_envs / (time.time() - iter_start))
 
-        writer.add_scalar("train/step", n_steps * iteration, iteration)
-        writer.add_scalar("train/learning_rate", agent.learning_rate, iteration)
-        writer.add_scalar("train/global_action_std", agent.actor.action_std.mean().item(), iteration)
-        writer.add_scalar("train/mean_kl", float(stats.mean_kl), iteration)
-        writer.add_scalar("train/mean_surrogate_loss", stats.mean_surrogate_loss, iteration)
-        writer.add_scalar("train/mean_value_loss", stats.mean_value_loss, iteration)
-        writer.add_scalar("train/mean_entropy", stats.mean_entropy, iteration)
-
+        metrics = {
+            "train/steps_per_second": sps,
+            "train/learning_rate": agent.learning_rate,
+            "train/global_action_std": agent.actor.action_std.mean().item(),
+            "train/mean_kl": float(stats.mean_kl),
+            "train/mean_surrogate_loss": stats.mean_surrogate_loss,
+            "train/mean_value_loss": stats.mean_value_loss,
+            "train/mean_entropy": stats.mean_entropy,
+            "train/grad_norm_actor": stats.mean_grad_norm_actor,
+            "train/grad_norm_critic": stats.mean_grad_norm_critic,
+        }
         log_line = (
-            f"[PPO] iteration={iteration}/{total_iterations} "
-            f"step={n_steps * iteration} "
-            f"learning_rate={agent.learning_rate:.2e} "
-            f"global_std={agent.actor.action_std.mean().item():.4f} "
-            f"mean_kl={stats.mean_kl:.4f} "
-            f"mean_surrogate_loss={stats.mean_surrogate_loss:.4f} "
-            f"mean_value_loss={stats.mean_value_loss:.4f} "
-            f"mean_entropy={stats.mean_entropy:.4f}"
+            f"[PPO-Genesis] iteration={iteration}/{total_iterations} step={global_step} sps={sps} "
+            f"mean_kl={stats.mean_kl:.4f} mean_value_loss={stats.mean_value_loss:.4f}"
         )
-
-        if iteration % eval_interval == 0 or iteration == total_iterations:
-            (
-                mean_eval_return,
-                mean_eval_length,
-                eval_success_rate,
-                mean_ee_to_obj,
-                mean_obj_to_goal,
-            ) = evaluate_policy(eval_env, agent, num_episodes=eval_episodes)
-
-            writer.add_scalar("eval/return", mean_eval_return, iteration)
-            writer.add_scalar("eval/length", mean_eval_length, iteration)
-            writer.add_scalar("eval/success_rate", eval_success_rate, iteration)
-            writer.add_scalar("eval/ee_to_obj_dist", mean_ee_to_obj, iteration)
-            writer.add_scalar("eval/obj_to_goal_dist", mean_obj_to_goal, iteration)
-
+        if ep_returns:
+            metrics["train/episode_return"] = sum(ep_returns) / len(ep_returns)
+            metrics["train/success_once"] = sum(ep_successes) / len(ep_successes)
             log_line += (
-                f" eval_return={mean_eval_return:.4f} "
-                f"eval_length={mean_eval_length:.2f} "
-                f"eval_success_rate={eval_success_rate:.2f} "
-                f"ee_to_obj={mean_ee_to_obj:.4f} "
-                f"obj_to_goal={mean_obj_to_goal:.4f}"
+                f" episode_return={metrics['train/episode_return']:.4f}"
+                f" success_once={metrics['train/success_once']:.2f}"
+            )
+            for key, values in ep_stages.items():
+                if values:
+                    metrics[f"train/{key}"] = sum(values) / len(values)
+                    log_line += f" {key}={metrics[f'train/{key}']:.2f}"
+        metrics["train/sim_errors"] = n_sim_errors
+        if n_sim_errors:
+            log_line += f" sim_errors={n_sim_errors}"
+
+        if iteration % config.eval_interval == 0 or iteration == total_iterations:
+            result = evaluate(agent, eval_env, n_episodes=DEFAULT_N_EVAL_EPISODES)
+            det, stoch = result.deterministic, result.stochastic
+            metrics.update(
+                {
+                    "eval/return": det.mean_return,
+                    "eval/length": det.mean_length,
+                    "eval/success_rate": det.success_rate,
+                    "eval/steps_to_success": det.mean_steps_to_success,
+                    "eval/success_rate_stoch": stoch.success_rate,
+                    "eval/return_stoch": stoch.mean_return,
+                    "eval/steps_to_success_stoch": stoch.mean_steps_to_success,
+                }
+            )
+            log_line += (
+                f" eval_success_rate={det.success_rate:.3f} eval_success_rate_stoch={stoch.success_rate:.3f}"
+                f" eval_steps_to_success={det.mean_steps_to_success:.2f}"
             )
 
-        print(log_line)
+        cumulative_wall_time += time.time() - iter_start
 
-        if (it + 1) % save_interval == 0 or (it + 1) == total_iterations:
-            model_path = run_dir / f"iter_{it + 1}.pt"
-            agent.save(model_path)
+        # logging must never kill a multi-hour run
+        if writer is not None:
+            try:
+                for key, value in metrics.items():
+                    writer.add_scalar(key, value, global_step)
+                writer.add_scalar("time/wall_clock_s", cumulative_wall_time, global_step)
+                writer.add_scalar("train/iteration", iteration, global_step)
+            except Exception as exc:
+                print(f"[warn] TensorBoard write failed ({type(exc).__name__}: {exc}); disabling it")
+                writer = None
+        if args.track:
+            try:
+                wandb.log({**metrics, "env_step": global_step, "wall_time_s": cumulative_wall_time, "iteration": iteration})
+            except Exception as exc:
+                print(f"[warn] wandb.log failed ({type(exc).__name__}: {exc})")
 
-    env.close()
-    eval_env.close()
-    writer.close()
+        print(log_line, flush=True)
+
+        if iteration % config.save_interval == 0 or iteration == total_iterations:
+            try:
+                ensure_dir(run_dir)
+                agent.save(run_dir / f"iter_{iteration}.pt", iteration=iteration)
+            except Exception as exc:
+                print(f"[warn] checkpoint save failed ({type(exc).__name__}: {exc})")
+
+    if writer is not None:
+        writer.close()
+    if args.track:
+        wandb.finish()
 
 
 if __name__ == "__main__":

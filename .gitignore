@@ -4,3 +4,5 @@ logs/
 .venv/
 .DS_Store
 /results/
+*.egg-info/
+.pytest_cache/

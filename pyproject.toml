@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rl_lab"
+version = "0.1.0"
+requires-python = ">=3.10"
+# Simulators (genesis-world, mujoco-warp) and SuperDec are installed per environment, not pulled in here:
+# rl_lab.geometry, rl_lab.superquadrics and rl_lab.rl import with torch and numpy only.
+dependencies = ["numpy", "torch", "gymnasium"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["rl_lab*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,11 +1,12 @@
+# Genesis/PPO environment (Python 3.10). Genesis is an editable install of third_party/genesis-world @ v1.4.3,
+# and rl_lab itself: pip install --no-deps -e submodules/rl_lab
 numpy>=1.24
 matplotlib>=3.7
 torch>=2.0
 gymnasium>=0.29
-tqdm
-moviepy
-pygame
-mujoco
 tensorboard==2.20.0
 wandb>=0.17
-mani_skill>=3.0.0
+opencv-python
+scipy
+trimesh
+pytest
