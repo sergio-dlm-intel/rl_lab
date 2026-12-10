@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from itertools import chain
 
@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
+from rl_lab.observations import map_obs
 from rl_lab.rl.buffers import RolloutBatch
 from rl_lab.rl.networks import GaussianActor, ValueNet
 from rl_lab.rl.ppo_config import PPOConfig
@@ -46,7 +47,8 @@ class PPOAgent:
     Proximal Policy Optimization (PPO) agent for continuous action spaces.
     """
 
-    def __init__(self, config: PPOConfig, obs_dim: int, act_dim: int, device: torch.device):
+    def __init__(self, config: PPOConfig, obs_dim, act_dim: int, device: torch.device):
+        """obs_dim: an int for flat observations, or {key: per-env shape} for dict observations."""
         self.config = config
         self.n_steps = config.num_steps * config.num_envs
         self.mini_batch_size = config.mini_batch_size
@@ -63,8 +65,11 @@ class PPOAgent:
         self.device = device
 
         hidden, spec = config.hidden_sizes, config.token_spec
-        self.actor = GaussianActor(obs_dim, act_dim, hidden, spec).to(self.device)
-        self.critic = ValueNet(obs_dim, hidden, spec).to(self.device)
+        actor_keys, critic_keys = config.actor_keys, config.critic_keys or config.actor_keys
+        if isinstance(obs_dim, Mapping) != (actor_keys is not None):
+            raise ValueError("config.actor_keys must be set exactly when observations are dicts")
+        self.actor = GaussianActor(obs_dim, act_dim, hidden, spec, actor_keys).to(self.device)
+        self.critic = ValueNet(obs_dim, hidden, spec, critic_keys).to(self.device)
 
         # Combined optimizer for actor and critic
         self.optimizer = optim.Adam(
@@ -181,7 +186,7 @@ class PPOAgent:
                 end = start + self.mini_batch_size
                 batch_indices = indices[start:end]
                 yield RolloutBatch(
-                    obs=batch.obs[batch_indices],
+                    obs=map_obs(lambda x: x[batch_indices], batch.obs),
                     act=batch.act[batch_indices],
                     logp=batch.logp[batch_indices],
                     mu=batch.mu[batch_indices],

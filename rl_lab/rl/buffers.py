@@ -2,10 +2,12 @@ from dataclasses import dataclass
 
 import torch
 
+from rl_lab.observations import Obs, map_obs
+
 
 @dataclass
 class RolloutBatch:
-    obs: torch.Tensor
+    obs: Obs
     act: torch.Tensor
     logp: torch.Tensor
     mu: torch.Tensor
@@ -22,11 +24,13 @@ class VecRolloutBuffer:
     (num_steps, num_envs, ...). get() flattens to (num_steps * num_envs, ...),
     which PPOAgent consumes directly when constructed with
     n_steps = num_steps * num_envs.
+
+    Observations may be a tensor or a dict of tensors of any per-env shape and dtype (e.g. bool masks); their
+    storage is allocated from the first stored observation.
     """
 
     def __init__(
         self,
-        obs_dim: int,
         act_dim: int,
         num_steps: int,
         num_envs: int,
@@ -34,7 +38,7 @@ class VecRolloutBuffer:
         gae_lambda: float,
         device: torch.device,
     ):
-        self.obs_buf = torch.zeros((num_steps, num_envs, obs_dim), dtype=torch.float, device=device)
+        self.obs_buf = None
         self.act_buf = torch.zeros((num_steps, num_envs, act_dim), dtype=torch.float, device=device)
         self.rew_buf = torch.zeros((num_steps, num_envs), dtype=torch.float, device=device)
         self.done_buf = torch.zeros((num_steps, num_envs), dtype=torch.bool, device=device)
@@ -61,7 +65,7 @@ class VecRolloutBuffer:
 
     def store(
         self,
-        obs: torch.Tensor,
+        obs: Obs,
         act: torch.Tensor,
         rew: torch.Tensor,
         done: torch.Tensor,
@@ -74,7 +78,15 @@ class VecRolloutBuffer:
         if self.ptr >= self.num_steps:
             raise ValueError("VecRolloutBuffer is full. Call get() before storing more data.")
 
-        self.obs_buf[self.ptr] = obs
+        if self.obs_buf is None:
+            self.obs_buf = map_obs(
+                lambda x: torch.zeros((self.num_steps, *x.shape), dtype=x.dtype, device=self.rew_buf.device), obs
+            )
+        if isinstance(obs, dict):
+            for key, value in obs.items():
+                self.obs_buf[key][self.ptr] = value
+        else:
+            self.obs_buf[self.ptr] = obs
         self.act_buf[self.ptr] = act
         self.rew_buf[self.ptr] = rew
         self.done_buf[self.ptr] = done
@@ -130,7 +142,7 @@ class VecRolloutBuffer:
 
         n = self.num_steps * self.num_envs
         batch = RolloutBatch(
-            obs=self.obs_buf.reshape(n, -1).to(device),
+            obs=map_obs(lambda x: x.flatten(0, 1).to(device), self.obs_buf),
             act=self.act_buf.reshape(n, -1).to(device),
             logp=self.logp_buf.reshape(n).to(device),
             mu=self.mu_buf.reshape(n, -1).to(device),

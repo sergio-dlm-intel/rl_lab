@@ -10,14 +10,24 @@ rl_lab.rl.evaluation run on any simulator. Semantics are ManiSkillVectorEnv(auto
   An env whose simulation diverges (sim error, non-finite or exploding observation or reward) is truncated with
   reward 0 and its last healthy observation, and flagged in info["sim_error"], so no NaN reaches the learner.
 
-Subclasses implement the hooks below; info from _evaluate must contain "success" and "elapsed_steps".
+Subclasses implement the hooks below; info from _evaluate must contain "success" and "elapsed_steps". _observe returns a
+(num_envs, obs_dim) tensor, or a dict of (num_envs, *shape) tensors when obs_dim is a dict {key: shape}.
 """
 
 import gymnasium as gym
 import numpy as np
 import torch
 
+from rl_lab.observations import map_obs, obs_tensors
+
 OBS_LIMIT = 1e3  # no healthy observation comes near this (positions < 2 m, normalised torques ~1)
+
+
+def _obs_space(obs_dim):
+    if isinstance(obs_dim, dict):
+        return gym.spaces.Dict({key: _obs_space(shape) for key, shape in obs_dim.items()})
+    shape = (obs_dim,) if isinstance(obs_dim, int) else tuple(obs_dim)
+    return gym.spaces.Box(-np.inf, np.inf, shape, np.float32)
 
 
 class VectorTaskEnv:
@@ -27,7 +37,7 @@ class VectorTaskEnv:
         self.control_timestep = control_timestep
         self.max_episode_steps = max_episode_steps
         self.ignore_terminations = ignore_terminations
-        self.single_observation_space = gym.spaces.Box(-np.inf, np.inf, (obs_dim,), np.float32)
+        self.single_observation_space = _obs_space(obs_dim)
         self.single_action_space = gym.spaces.Box(-1.0, 1.0, (act_dim,), np.float32)
         self.observation_space = gym.vector.utils.batch_space(self.single_observation_space, num_envs)
         self.action_space = gym.vector.utils.batch_space(self.single_action_space, num_envs)
@@ -85,14 +95,16 @@ class VectorTaskEnv:
         info = self._evaluate()
         obs = self._observe()
         reward = self._reward(info)
-        sim_error = (
-            self._sim_error()
-            | ~torch.isfinite(obs).all(1)
-            | (obs.abs().amax(1) > OBS_LIMIT)
-            | ~torch.isfinite(reward)
-        )
+        sim_error = self._sim_error() | ~torch.isfinite(reward)
+        for value in obs_tensors(obs):
+            if value.is_floating_point():
+                value = value.flatten(1)
+                sim_error |= ~torch.isfinite(value).all(1) | (value.abs().amax(1) > OBS_LIMIT)
         if sim_error.any():
-            obs = torch.where(sim_error[:, None], self._last_obs, obs)
+            if isinstance(obs, dict):
+                obs = {k: _where_envs(sim_error, self._last_obs[k], v) for k, v in obs.items()}
+            else:
+                obs = _where_envs(sim_error, self._last_obs, obs)
             reward = torch.where(sim_error, torch.zeros_like(reward), reward)
         truncated = self.elapsed_steps >= self.max_episode_steps
         truncated |= sim_error
@@ -112,7 +124,7 @@ class VectorTaskEnv:
 
         done = terminated | truncated
         if done.any():
-            final_obs, final_info = obs.clone(), info
+            final_obs, final_info = map_obs(torch.clone, obs), info
             obs, info = self.reset(options={"env_idx": self._all[done]})
             info["final_observation"] = final_obs
             info["final_info"] = final_info
@@ -127,3 +139,8 @@ class VectorTaskEnv:
 
     def close(self):
         pass
+
+
+def _where_envs(env_mask, a, b):
+    """a for the envs in env_mask, else b."""
+    return torch.where(env_mask.view(-1, *[1] * (a.dim() - 1)), a, b)

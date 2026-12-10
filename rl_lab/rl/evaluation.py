@@ -160,10 +160,10 @@ def _score(agent, env, episodes_per_env: int, seed_base: int, generator) -> Eval
         # module docstring, property 2.
         obs, _ = env.reset(seed=seed_base, options={"reconfigure": True})
 
-        counts = torch.zeros(num_envs, dtype=torch.long, device=obs.device)
+        counts = torch.zeros(num_envs, dtype=torch.long, device=env.device)
         # nan = no success recorded yet in the current episode
         first_success_step = torch.full(
-            (num_envs,), float("nan"), device=obs.device
+            (num_envs,), float("nan"), device=env.device
         )
 
         while int(counts.min()) < episodes_per_env and steps < _MAX_EVAL_STEPS:
@@ -259,7 +259,8 @@ def evaluate(
     Score `agent` on `env` over exactly `n_episodes` episodes, twice: once with
     the policy mean (headline) and once with the policy as trained.
 
-    `env` must follow the rl_lab.envs.vector_env.VectorTaskEnv contract (auto-reset, `final_info["episode"]`).
+    `env` must follow the rl_lab.envs.vector_env.VectorTaskEnv contract (auto-reset, `final_info["episode"]`);
+    its observations may be a tensor or a dict of tensors, passed to the agent as they are.
     `agent` must
     expose a deterministic `predict_action(obs)` (the policy mean, no sampling)
     and an `actor.log_std` parameter.

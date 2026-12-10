@@ -17,8 +17,10 @@ GOAL = 1.0  # one full push, since the contract clamps actions to [-1, 1]
 class LineEnv(VectorTaskEnv):
     """Each env is a point on a line, moved by the action; success at x >= GOAL. diverge[i] makes env i's obs NaN."""
 
+    OBS_DIM = 1
+
     def __init__(self, num_envs, max_episode_steps=5, ignore_terminations=False):
-        super().__init__(num_envs, 1, 1, torch.device("cpu"), 0.05, max_episode_steps, ignore_terminations)
+        super().__init__(num_envs, self.OBS_DIM, 1, torch.device("cpu"), 0.05, max_episode_steps, ignore_terminations)
         self.x = torch.zeros(num_envs)
         self.diverge = torch.zeros(num_envs, dtype=torch.bool)
 
@@ -131,6 +133,61 @@ def test_evaluate_scores_every_env_equally():
 def test_evaluate_rejects_uneven_quota():
     with pytest.raises(ValueError):
         evaluate(PushAgent(1.0), LineEnv(4), n_episodes=6)
+
+
+class DictLineEnv(LineEnv):
+    """LineEnv observed as a dict of mixed shapes: position, a goal history and a bool mask."""
+
+    OBS_DIM = {"policy": (1,), "goal": (3, 1), "mask": (4,)}
+
+    def _observe(self):
+        x = super()._observe()
+        return {
+            "policy": x,
+            "goal": (GOAL - x)[:, None, :].expand(-1, 3, -1).clone(),
+            "mask": torch.ones(self.num_envs, 4, dtype=torch.bool),
+        }
+
+
+class DictPushAgent(PushAgent):
+    def predict_action(self, obs):
+        return torch.full_like(obs["policy"], self.step)
+
+
+def test_dict_observation_space_matches_observations():
+    env = DictLineEnv(4)
+    obs, _ = env.reset(seed=0)
+    assert set(obs) == set(env.single_observation_space.spaces)
+    for key, space in env.single_observation_space.spaces.items():
+        assert obs[key].shape == (4, *space.shape)
+
+
+def test_dict_observation_auto_resets_and_reports_the_finished_episode():
+    env = DictLineEnv(2, max_episode_steps=2)
+    env.reset(seed=0)
+    env.step(push(2, 0.0))
+    obs, reward, _, truncated, info = env.step(push(2, 0.5))
+    assert truncated.all()
+    torch.testing.assert_close(info["final_observation"]["policy"], reward[:, None])
+    assert info["final_observation"]["mask"].dtype == torch.bool
+    assert (obs["policy"] < 0.1).all()
+
+
+def test_diverged_dict_env_is_truncated_with_its_last_observation():
+    env = DictLineEnv(2, max_episode_steps=10)
+    obs0, _ = env.reset(seed=0)
+    env.diverge[1] = True
+    _, reward, _, truncated, info = env.step(push(2, 0.5))
+    assert truncated.tolist() == [False, True]
+    assert reward[1] == 0.0
+    torch.testing.assert_close(info["final_observation"]["goal"][1], obs0["goal"][1])
+
+
+def test_evaluate_works_with_dict_observations():
+    env = DictLineEnv(4, max_episode_steps=5)
+    result = evaluate(DictPushAgent(1.0), env, n_episodes=8)
+    assert result.n_episodes == 8 and result.success_rate == 1.0
+    assert evaluate(DictPushAgent(0.1), env, n_episodes=8).success_rate == 0.0
 
 
 @pytest.mark.skipif(

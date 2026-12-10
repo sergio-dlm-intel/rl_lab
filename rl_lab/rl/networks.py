@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -73,8 +74,16 @@ class TokenMLP(nn.Module):
         return self.head(torch.cat([obs[..., : self.state_dim], pooled], -1))
 
 
-def build_net(obs_dim, hidden_sizes, output_dim, token_spec=None):
-    """Plain MLP, or a TokenMLP when the observation ends in Object tokens."""
+def build_net(obs_dim, hidden_sizes, output_dim, token_spec=None, obs_keys=None):
+    """
+    Plain MLP, or a TokenMLP when the observation ends in Object tokens.
+
+    With obs_keys, obs_dim maps each key of a dict observation to its per-env shape, and the net reads only those
+    keys, flattened and concatenated in order (so a token_spec reads the last key).
+    """
+    if obs_keys is not None:
+        input_dim = sum(math.prod(obs_dim[key]) for key in obs_keys)
+        return SelectKeys(obs_keys, build_net(input_dim, hidden_sizes, output_dim, token_spec))
     if token_spec is None:
         return build_mlp(obs_dim, hidden_sizes, output_dim)
     if obs_dim <= token_spec.n_tokens * token_spec.token_dim:
@@ -82,14 +91,26 @@ def build_net(obs_dim, hidden_sizes, output_dim, token_spec=None):
     return TokenMLP(obs_dim, hidden_sizes, output_dim, token_spec.n_tokens, token_spec.token_dim)
 
 
+class SelectKeys(nn.Module):
+    """Feeds net the concatenation of the flattened obs[key] for key in keys (bool masks as 0/1)."""
+
+    def __init__(self, keys, net):
+        super().__init__()
+        self.keys = tuple(keys)
+        self.net = net
+
+    def forward(self, obs: dict[str, torch.Tensor]) -> torch.Tensor:
+        return self.net(torch.cat([obs[key].flatten(1).float() for key in self.keys], -1))
+
+
 class ValueNet(nn.Module):
     """
     State-value network V(s), used by PPO.
     """
 
-    def __init__(self, obs_dim: int, hidden_sizes: Sequence[int], token_spec=None):
+    def __init__(self, obs_dim, hidden_sizes: Sequence[int], token_spec=None, obs_keys=None):
         super().__init__()
-        self.net = build_net(obs_dim, hidden_sizes, 1, token_spec)
+        self.net = build_net(obs_dim, hidden_sizes, 1, token_spec, obs_keys)
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         return self.net(obs).squeeze(-1)
@@ -116,9 +137,9 @@ class GaussianActor(nn.Module):
     def entropy(self):
         return self.distribution.entropy().sum(dim=-1)
 
-    def __init__(self, obs_dim: int, act_dim: int, hidden_sizes: Sequence[int], token_spec=None):
+    def __init__(self, obs_dim, act_dim: int, hidden_sizes: Sequence[int], token_spec=None, obs_keys=None):
         super().__init__()
-        self.mu_net = build_net(obs_dim, hidden_sizes, act_dim, token_spec)
+        self.mu_net = build_net(obs_dim, hidden_sizes, act_dim, token_spec, obs_keys)
         self.log_std = nn.Parameter(torch.full((act_dim,), -1.0, dtype=torch.float32))
         self.distribution = None
 

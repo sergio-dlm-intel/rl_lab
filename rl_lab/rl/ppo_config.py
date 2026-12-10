@@ -30,6 +30,10 @@ class PPOConfig:
     eval_interval: int = 100
     num_eval_envs: int = 128  # DEFAULT_N_EVAL_EPISODES must be a multiple of it (rl_lab.rl.evaluation)
     token_spec: TokenSpec | None = None
+    # Dict observations only: the keys each network reads, flattened and concatenated in this order. critic_keys
+    # defaults to actor_keys; the critic may add privileged keys the actor never sees.
+    actor_keys: tuple[str, ...] | None = None
+    critic_keys: tuple[str, ...] | None = None
 
 
 # Step 2 of docs/2026-10-06_superquadric-grasping-plan.md: Franka PickCube, ground-truth state. Same recipe as the

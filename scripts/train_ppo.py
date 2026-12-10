@@ -15,10 +15,12 @@ from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
+import gymnasium as gym
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from rl_lab.envs.registry import TASKS, make_env
+from rl_lab.observations import map_obs
 from rl_lab.rl.buffers import VecRolloutBuffer
 from rl_lab.rl.common import ensure_dir, set_seed
 from rl_lab.rl.evaluation import DEFAULT_N_EVAL_EPISODES, evaluate
@@ -56,13 +58,13 @@ def main():
 
     env = make_env(args.task, num_envs, ignore_terminations=True, reach=args.reach)
     eval_env = make_env(args.task, config.num_eval_envs, reach=args.reach)
-    obs_dim = env.single_observation_space.shape[0]
+    space = env.single_observation_space
+    obs_dim = {k: s.shape for k, s in space.spaces.items()} if isinstance(space, gym.spaces.Dict) else space.shape[0]
     act_dim = env.single_action_space.shape[0]
     print(f"env={config.env_id} num_envs={num_envs} obs_dim={obs_dim} act_dim={act_dim}")
 
     agent = PPOAgent(config, obs_dim, act_dim, device)
     buffer = VecRolloutBuffer(
-        obs_dim=obs_dim,
         act_dim=act_dim,
         num_steps=num_steps,
         num_envs=num_envs,
@@ -118,7 +120,8 @@ def main():
                 done = terminated | truncated
                 buffer.store(obs=obs, act=action_raw, rew=reward, done=done, val=value, logp=logp, mu=mu, std=std)
                 if "final_observation" in infos:
-                    buffer.set_final_values(done, agent.critic(infos["final_observation"][done]))
+                    final_obs = map_obs(lambda x: x[done], infos["final_observation"])
+                    buffer.set_final_values(done, agent.critic(final_obs))
                     episode = infos["final_info"]["episode"]
                     ep_returns.extend(episode["return"][done].tolist())
                     ep_successes.extend(episode["success_once"][done].float().tolist())
