@@ -11,10 +11,6 @@ Tasks subclass GenesisFrankaEnv, add their object in _add_object, and implement 
 """
 
 import math
-import os
-
-# quadrants imports pip, after which setuptools' distutils shim breaks `import torch._dynamo`
-os.environ.setdefault("QD_MANYLINUX2014_OK", "1")
 
 import numpy as np
 import torch
