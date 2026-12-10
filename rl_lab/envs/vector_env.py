@@ -101,10 +101,7 @@ class VectorTaskEnv:
                 value = value.flatten(1)
                 sim_error |= ~torch.isfinite(value).all(1) | (value.abs().amax(1) > OBS_LIMIT)
         if sim_error.any():
-            if isinstance(obs, dict):
-                obs = {k: _where_envs(sim_error, self._last_obs[k], v) for k, v in obs.items()}
-            else:
-                obs = _where_envs(sim_error, self._last_obs, obs)
+            obs = map_obs(lambda last, new: _where_envs(sim_error, last, new), self._last_obs, obs)
             reward = torch.where(sim_error, torch.zeros_like(reward), reward)
         truncated = self.elapsed_steps >= self.max_episode_steps
         truncated |= sim_error

@@ -7,11 +7,11 @@ import torch
 Obs = torch.Tensor | dict[str, torch.Tensor]
 
 
-def map_obs(fn: Callable[[torch.Tensor], torch.Tensor], obs: Obs) -> Obs:
-    """Apply fn to the tensor, or to every entry of the dict."""
+def map_obs(fn: Callable[..., torch.Tensor], obs: Obs, *others: Obs) -> Obs:
+    """Apply fn to the tensor, or to every entry of the dict; others are matched to obs entry by entry."""
     if isinstance(obs, dict):
-        return {key: fn(value) for key, value in obs.items()}
-    return fn(obs)
+        return {key: fn(value, *(other[key] for other in others)) for key, value in obs.items()}
+    return fn(obs, *others)
 
 
 def obs_tensors(obs: Obs) -> list[torch.Tensor]:

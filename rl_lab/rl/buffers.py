@@ -82,11 +82,7 @@ class VecRolloutBuffer:
             self.obs_buf = map_obs(
                 lambda x: torch.zeros((self.num_steps, *x.shape), dtype=x.dtype, device=self.rew_buf.device), obs
             )
-        if isinstance(obs, dict):
-            for key, value in obs.items():
-                self.obs_buf[key][self.ptr] = value
-        else:
-            self.obs_buf[self.ptr] = obs
+        map_obs(lambda buf, value: buf[self.ptr].copy_(value), self.obs_buf, obs)
         self.act_buf[self.ptr] = act
         self.rew_buf[self.ptr] = rew
         self.done_buf[self.ptr] = done

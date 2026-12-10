@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from rl_lab.observations import map_obs
+from rl_lab.observations import Obs, map_obs
 from rl_lab.rl.buffers import RolloutBatch
 from rl_lab.rl.networks import GaussianActor, ValueNet
 from rl_lab.rl.ppo_config import PPOConfig
@@ -77,12 +77,12 @@ class PPOAgent:
             lr=self.learning_rate,
         )
 
-    def select_action(self, obs: torch.Tensor):
+    def select_action(self, obs: Obs):
         """
         Sample an action from the current policy.
 
         Args:
-            obs (torch.Tensor): observation tensor
+            obs: observation tensor, or dict of tensors
 
         Returns:
             action (torch.Tensor): sampled action
@@ -102,7 +102,7 @@ class PPOAgent:
 
         return action, action_clipped, value, action_log_prob, action_mu, action_std
 
-    def predict_action(self, obs: torch.Tensor):
+    def predict_action(self, obs: Obs):
         """
         Deterministic action for evaluation.
         """
