@@ -26,12 +26,21 @@ GRIPPER_KP, GRIPPER_FORCE = 1000.0, 20.0
 
 
 class RobotReference(NamedTuple):
-    """One demo's Robot reference plus the full simulator state per frame."""
-
     arm: np.ndarray  # (T, 7) joint positions
     gripper: np.ndarray  # (T,) per-finger opening, finger1 = +g, finger2 = -g
+
+
+class SimStates(NamedTuple):
+    """Full MuJoCo state (robot and objects) per frame, recorded in a demo or simulated."""
+
     qpos: np.ndarray  # (T, nq)
     qvel: np.ndarray  # (T, nv)
+
+
+class TrackingError(NamedTuple):
+    arm_deg: np.ndarray  # (T, 7) |joint position error|
+    arm_vel_deg_s: np.ndarray  # (T, 7) |joint velocity error|
+    gripper_mm: np.ndarray  # (T,) |per-finger opening error|
 
 
 def demo_xml(demo_file: Path, demo: str) -> str:
@@ -58,9 +67,9 @@ def load_demo_model(demo_file: Path, demo: str) -> mujoco.MjModel:
     tendon = spec.add_tendon(name="gripper0_opening")
     tendon.wrap_joint(FINGER_JOINTS[0], 0.5)
     tendon.wrap_joint(FINGER_JOINTS[1], -0.5)
-    data = np.zeros(mujoco.mjNEQDATA)
-    data[1] = -1.0
-    spec.add_equality(type=mujoco.mjtEq.mjEQ_JOINT, name1=FINGER_JOINTS[1], name2=FINGER_JOINTS[0], data=data)
+    eq_data = np.zeros(mujoco.mjNEQDATA)
+    eq_data[1] = -1.0
+    spec.add_equality(type=mujoco.mjtEq.mjEQ_JOINT, name1=FINGER_JOINTS[1], name2=FINGER_JOINTS[0], data=eq_data)
     # Opening-space PD equivalent to robosuite's per-finger kp and force limit on two fingers.
     _add_pd(spec, "gripper0_opening", mujoco.mjtTrn.mjTRN_TENDON, 2 * GRIPPER_KP, 0.0, [0.0, 0.04], 2 * GRIPPER_FORCE)
     return spec.compile()
@@ -81,14 +90,29 @@ def joint_qpos_ids(model: mujoco.MjModel, names) -> np.ndarray:
     return np.array([model.jnt_qposadr[model.joint(name).id] for name in names])
 
 
-def robot_reference(model: mujoco.MjModel, demo_file: Path, demo: str) -> RobotReference:
+def demo_states(model: mujoco.MjModel, demo_file: Path, demo: str) -> SimStates:
     with h5py.File(demo_file, "r") as f:
         states = f["data"][demo]["states"][:]
     # robosuite flattens the state as [time, qpos, qvel].
     qpos, qvel = states[:, 1 : 1 + model.nq], states[:, 1 + model.nq :]
     assert qvel.shape[1] == model.nv, "demo state does not match the model"
-    fingers = qpos[:, joint_qpos_ids(model, FINGER_JOINTS)]
-    return RobotReference(qpos[:, joint_qpos_ids(model, ARM_JOINTS)], (fingers[:, 0] - fingers[:, 1]) / 2, qpos, qvel)
+    return SimStates(qpos, qvel)
+
+
+def robot_reference(model: mujoco.MjModel, states: SimStates) -> RobotReference:
+    fingers = states.qpos[:, joint_qpos_ids(model, FINGER_JOINTS)]
+    return RobotReference(states.qpos[:, joint_qpos_ids(model, ARM_JOINTS)], (fingers[:, 0] - fingers[:, 1]) / 2)
+
+
+def tracking_error(model: mujoco.MjModel, demo: SimStates, sim: SimStates) -> TrackingError:
+    """Error of a replay (sim[t] after step t) against the demo frame it targeted, demo[t + 1]."""
+    ref, achieved = robot_reference(model, demo), robot_reference(model, sim)
+    arm_dofs = np.array([model.jnt_dofadr[model.joint(name).id] for name in ARM_JOINTS])
+    return TrackingError(
+        np.rad2deg(np.abs(achieved.arm - ref.arm[1:])),
+        np.rad2deg(np.abs(sim.qvel[:, arm_dofs] - demo.qvel[1:, arm_dofs])),
+        1e3 * np.abs(achieved.gripper - ref.gripper[1:]),
+    )
 
 
 def replay_ctrl(ref: RobotReference) -> np.ndarray:
@@ -96,14 +120,14 @@ def replay_ctrl(ref: RobotReference) -> np.ndarray:
     return np.concatenate([ref.arm[1:], ref.gripper[1:, None]], axis=1)
 
 
-def simulate(model: mujoco.MjModel, qpos0: np.ndarray, qvel0: np.ndarray, ctrl: np.ndarray) -> np.ndarray:
-    """Run ctrl (T, nu), each held for CONTROL_DT, in MuJoCo Warp from (qpos0, qvel0); returns qpos (T, nq) after each."""
+def simulate(model: mujoco.MjModel, qpos0: np.ndarray, qvel0: np.ndarray, ctrl: np.ndarray) -> SimStates:
+    """Run ctrl (T, nu), each held for CONTROL_DT, in MuJoCo Warp from (qpos0, qvel0); returns the T states after each."""
     data = mujoco.MjData(model)
     data.qpos[:], data.qvel[:] = qpos0, qvel0
     mujoco.mj_forward(model, data)
     m, d = mjw.put_model(model), mjw.put_data(model, data)
     substeps = round(CONTROL_DT / model.opt.timestep)
-    qpos = np.empty((len(ctrl), model.nq))
+    qpos, qvel = np.empty((len(ctrl), model.nq)), np.empty((len(ctrl), model.nv))
     graph = None
     for t, u in enumerate(ctrl):
         wp.copy(d.ctrl, wp.array(u[None].astype(np.float32), dtype=float))
@@ -119,5 +143,5 @@ def simulate(model: mujoco.MjModel, qpos0: np.ndarray, qvel0: np.ndarray, ctrl: 
                     mjw.step(m, d)
             graph = capture.graph
             wp.capture_launch(graph)
-        qpos[t] = d.qpos.numpy()[0]
-    return qpos
+        qpos[t], qvel[t] = d.qpos.numpy()[0], d.qvel.numpy()[0]
+    return SimStates(qpos, qvel)
