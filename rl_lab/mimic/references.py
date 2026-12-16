@@ -42,12 +42,15 @@ def _free_joint_bodies(model: mujoco.MjModel) -> list[tuple[str, str, int]]:
     return result
 
 
+def _is_parked(pos: np.ndarray) -> bool:
+    return bool(np.any(np.abs(pos) > PARKED_THRESHOLD))
+
+
 def object_reference(model: mujoco.MjModel, states: scene.SimStates) -> dict[str, np.ndarray]:
     """Extract (T, 7) pose [pos3, wxyz_quat] for each free-joint body, excluding parked."""
     refs = {}
     for _, body_name, qposadr in _free_joint_bodies(model):
-        pos0 = states.qpos[0, qposadr : qposadr + 3]
-        if np.any(np.abs(pos0) > PARKED_THRESHOLD):
+        if _is_parked(states.qpos[0, qposadr : qposadr + 3]):
             continue
         refs[body_name] = states.qpos[:, qposadr : qposadr + 7].copy()
     return refs
@@ -59,12 +62,12 @@ def task_scene_info(model: mujoco.MjModel, demo_file: Path, n_check: int = 10) -
     parked, candidates = [], []
     with h5py.File(demo_file, "r") as f:
         demos = sorted(f["data"].keys())[:n_check]
-        for _, body_name, qposadr in free:
-            pos0 = scene.demo_states(model, demo_file, demos[0]).qpos[0, qposadr : qposadr + 3]
-            if np.any(np.abs(pos0) > PARKED_THRESHOLD):
-                parked.append(body_name)
-                continue
-            candidates.append((body_name, qposadr))
+    first_states = scene.demo_states(model, demo_file, demos[0])
+    for _, body_name, qposadr in free:
+        if _is_parked(first_states.qpos[0, qposadr : qposadr + 3]):
+            parked.append(body_name)
+            continue
+        candidates.append((body_name, qposadr))
 
     # A body is Movable if its pose changes within any demo; Fixture otherwise.
     movable, fixture = [], []
@@ -73,7 +76,10 @@ def task_scene_info(model: mujoco.MjModel, demo_file: Path, n_check: int = 10) -
         for demo_name in demos:
             states = scene.demo_states(model, demo_file, demo_name)
             poses = states.qpos[:, qposadr : qposadr + 7]
-            if np.linalg.norm(poses[-1, :3] - poses[0, :3]) > 0.005:
+            pos_change = np.linalg.norm(poses[-1, :3] - poses[0, :3])
+            # Quaternion distance: 1 - |q1·q2| (0 = identical, 1 = opposite).
+            quat_change = 1.0 - np.abs(np.sum(poses[-1, 3:7] * poses[0, 3:7]))
+            if pos_change > 0.005 or quat_change > 0.01:
                 moved = True
                 break
         (movable if moved else fixture).append(body_name)
@@ -92,12 +98,8 @@ def build_references(task: str, demo_file: Path) -> ReferenceSet:
     for demo_name in demo_names:
         states = scene.demo_states(model, demo_file, demo_name)
         robot = scene.robot_reference(model, states)
-        objects = {}
-        for body_name in info.movable:
-            for _, bn, qposadr in _free_joint_bodies(model):
-                if bn == body_name:
-                    objects[body_name] = states.qpos[:, qposadr : qposadr + 7].copy()
-                    break
+        all_obj = object_reference(model, states)
+        objects = {name: all_obj[name] for name in info.movable}
         refs.append(Reference(demo_name, robot, objects))
 
     rng = np.random.default_rng(seed=0)
@@ -110,42 +112,35 @@ def build_references(task: str, demo_file: Path) -> ReferenceSet:
 
 
 def save_references(ref_set: ReferenceSet, path: Path) -> None:
-    """Save a ReferenceSet to a compressed npz file."""
-    arrays = {
-        "task": np.array(ref_set.task),
-        "movable": np.array(ref_set.scene_info.movable),
-        "fixture": np.array(ref_set.scene_info.fixture),
-        "parked": np.array(ref_set.scene_info.parked),
-    }
-    for split_name, refs in [("train", ref_set.train), ("held_out", ref_set.held_out)]:
-        arrays[f"{split_name}_demos"] = np.array([r.demo for r in refs])
-        arrays[f"{split_name}_arm"] = np.array([r.robot.arm for r in refs], dtype=object)
-        arrays[f"{split_name}_gripper"] = np.array([r.robot.gripper for r in refs], dtype=object)
-        for body in ref_set.scene_info.movable:
-            arrays[f"{split_name}_{body}"] = np.array([r.objects[body] for r in refs], dtype=object)
-
-    np.savez_compressed(path, **arrays)
+    """Save a ReferenceSet to an HDF5 file."""
+    import json
+    with h5py.File(path, "w") as f:
+        f.attrs["task"] = ref_set.task
+        f.attrs["scene_info"] = json.dumps(ref_set.scene_info._asdict())
+        for split_name, refs in [("train", ref_set.train), ("held_out", ref_set.held_out)]:
+            g = f.create_group(split_name)
+            for r in refs:
+                dg = g.create_group(r.demo)
+                dg.create_dataset("arm", data=r.robot.arm)
+                dg.create_dataset("gripper", data=r.robot.gripper)
+                for body, pose in r.objects.items():
+                    dg.create_dataset(body, data=pose)
 
 
 def load_references(path: Path) -> ReferenceSet:
-    """Load a ReferenceSet from an npz file."""
-    data = np.load(path, allow_pickle=True)
-    task = str(data["task"])
-    info = SceneInfo(
-        list(data["movable"]),
-        list(data["fixture"]),
-        list(data["parked"]),
-    )
-    refs = {}
-    for split_name in ("train", "held_out"):
-        demo_names = data[f"{split_name}_demos"]
-        arms = data[f"{split_name}_arm"]
-        grippers = data[f"{split_name}_gripper"]
-        split_refs = []
-        for i, demo_name in enumerate(demo_names):
-            robot = scene.RobotReference(arms[i], grippers[i])
-            objects = {body: data[f"{split_name}_{body}"][i] for body in info.movable}
-            split_refs.append(Reference(str(demo_name), robot, objects))
-        refs[split_name] = split_refs
-
+    """Load a ReferenceSet from an HDF5 file."""
+    import json
+    with h5py.File(path, "r") as f:
+        task = f.attrs["task"]
+        info = SceneInfo(**json.loads(f.attrs["scene_info"]))
+        refs = {}
+        for split_name in ("train", "held_out"):
+            g = f[split_name]
+            split_refs = []
+            for demo_name in sorted(g.keys()):
+                dg = g[demo_name]
+                robot = scene.RobotReference(dg["arm"][:], dg["gripper"][:])
+                objects = {body: dg[body][:] for body in info.movable}
+                split_refs.append(Reference(demo_name, robot, objects))
+            refs[split_name] = split_refs
     return ReferenceSet(task, info, refs["train"], refs["held_out"])

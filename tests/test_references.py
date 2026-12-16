@@ -1,7 +1,5 @@
 """Reference pipeline for MimicGen core D0 demos (#5). Runs in .venv-mjw only."""
 
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -95,7 +93,7 @@ def test_each_reference_has_robot_and_object(stack_model):
 
 def test_cache_round_trip(stack_model, tmp_path):
     ref_set = references.build_references("stack", STACK_D0)
-    cache = tmp_path / "stack_d0_refs.npz"
+    cache = tmp_path / "stack_d0_refs.h5"
     references.save_references(ref_set, cache)
     loaded = references.load_references(cache)
     assert len(loaded.train) == len(ref_set.train)
