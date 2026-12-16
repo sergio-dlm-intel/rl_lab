@@ -12,6 +12,12 @@ import warp as wp
 
 DATA_ROOT = Path.home() / "data"
 DEMO_FILES = {"stack": DATA_ROOT / "mimicgen/source/stack.hdf5"}
+CORE_D0_FILES = {
+    "stack": DATA_ROOT / "mimicgen/core/stack_d0.hdf5",
+    "square": DATA_ROOT / "mimicgen/core/square_d0.hdf5",
+    "threading": DATA_ROOT / "mimicgen/core/threading_d0.hdf5",
+    "three_piece_assembly": DATA_ROOT / "mimicgen/core/three_piece_assembly_d0.hdf5",
+}
 # robosuite 1.4.1 models/assets; the demo XMLs reference them by absolute paths from the recording machine.
 ROBOSUITE_ASSETS = DATA_ROOT / "robosuite-1.4.1/robosuite/models/assets"
 
