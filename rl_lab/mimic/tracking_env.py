@@ -13,7 +13,12 @@ OBS_DIM = 15  # q_arm 7 | qd_arm 7 | gripper_opening 1
 ACT_DIM = 8
 MAX_EPISODE_STEPS = 200
 SIM_DT = 0.01  # 5 substeps per 20 Hz control step (tracking error unchanged vs robosuite's 0.002)
+# MuJoCo Warp constraint buffer; Stack scene peaks at ~109 contacts at zero qpos.
 NJMAX = 256
+
+
+def _joint_dof_ids(model, names):
+    return np.array([model.jnt_dofadr[model.joint(name).id] for name in names])
 
 
 class StackTrackingEnv(VectorTaskEnv):
@@ -25,12 +30,15 @@ class StackTrackingEnv(VectorTaskEnv):
         self._mjm = scene.load_demo_model(demo_file, demo)
         self._mjm.opt.timestep = SIM_DT
         self._states0 = scene.demo_states(self._mjm, demo_file, demo)
-        self._arm_ids = scene.joint_qpos_ids(self._mjm, scene.ARM_JOINTS)
+        self._arm_qpos_ids = scene.joint_qpos_ids(self._mjm, scene.ARM_JOINTS)
+        self._arm_dof_ids = _joint_dof_ids(self._mjm, scene.ARM_JOINTS)
         self._finger_ids = scene.joint_qpos_ids(self._mjm, scene.FINGER_JOINTS)
         arm_lo = np.array([self._mjm.joint(name).range[0] for name in scene.ARM_JOINTS])
         arm_hi = np.array([self._mjm.joint(name).range[1] for name in scene.ARM_JOINTS])
-        self._ctrl_lo = np.concatenate([arm_lo, [0.0]])
-        self._ctrl_hi = np.concatenate([arm_hi, [0.04]])
+        # Default pose: demo's first frame arm + closed gripper. action=0 maps here (ADR 0002).
+        ref = scene.robot_reference(self._mjm, self._states0)
+        self._default_ctrl = np.concatenate([ref.arm[0], [ref.gripper[0]]])
+        self._ctrl_range = np.concatenate([arm_hi - arm_lo, [0.04]])
         if device is None:
             device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         super().__init__(num_envs, OBS_DIM, ACT_DIM, device, scene.CONTROL_DT, max_episode_steps, ignore_terminations)
@@ -45,27 +53,23 @@ class StackTrackingEnv(VectorTaskEnv):
         self._m = mjw.put_model(self._mjm)
         self._d = mjw.put_data(self._mjm, data, nworld=num_envs, njmax=NJMAX)
         self._graph = None
-        # Warm up: run one eager step so kernels compile before graph capture.
+        # Run one eager substep so every kernel compiles before CUDA graph capture.
         for _ in range(self._substeps):
             mjw.step(self._m, self._d)
         self._qpos_t = wp.to_torch(self._d.qpos)
         self._qvel_t = wp.to_torch(self._d.qvel)
         self._ctrl_t = wp.to_torch(self._d.ctrl)
-        self._ctrl_lo_t = torch.tensor(self._ctrl_lo, dtype=torch.float32, device=self.device)
-        self._ctrl_hi_t = torch.tensor(self._ctrl_hi, dtype=torch.float32, device=self.device)
+        self._default_ctrl_t = torch.tensor(self._default_ctrl, dtype=torch.float32, device=self.device)
+        self._ctrl_range_t = torch.tensor(self._ctrl_range, dtype=torch.float32, device=self.device)
+        self._qpos0_t = torch.tensor(self._states0.qpos[0], dtype=torch.float32, device=self.device)
+        self._qvel0_t = torch.tensor(self._states0.qvel[0], dtype=torch.float32, device=self.device)
 
     def _reset_idx(self, env_idx):
-        idx = env_idx.cpu().numpy()
-        qp = self._d.qpos.numpy()
-        qv = self._d.qvel.numpy()
-        qp[idx] = self._states0.qpos[0]
-        qv[idx] = self._states0.qvel[0]
-        wp.copy(self._d.qpos, wp.array(qp, dtype=float))
-        wp.copy(self._d.qvel, wp.array(qv, dtype=float))
+        self._qpos_t[env_idx] = self._qpos0_t
+        self._qvel_t[env_idx] = self._qvel0_t
 
     def _apply_action(self, action):
-        # Map [-1, 1] to [ctrl_lo, ctrl_hi]
-        ctrl = self._ctrl_lo_t + (action + 1.0) * 0.5 * (self._ctrl_hi_t - self._ctrl_lo_t)
+        ctrl = self._default_ctrl_t + action * 0.5 * self._ctrl_range_t
         self._ctrl_t.copy_(ctrl)
         if self._graph is None:
             with wp.ScopedCapture() as capture:
@@ -75,14 +79,13 @@ class StackTrackingEnv(VectorTaskEnv):
         wp.capture_launch(self._graph)
 
     def _observe(self):
-        qpos = self._qpos_t
-        qvel = self._qvel_t
-        arm_q = qpos[:, self._arm_ids]
-        arm_qd = qvel[:, :7]
-        fingers = qpos[:, self._finger_ids]
+        arm_q = self._qpos_t[:, self._arm_qpos_ids]
+        arm_qd = self._qvel_t[:, self._arm_dof_ids]
+        fingers = self._qpos_t[:, self._finger_ids]
         opening = (fingers[:, 0] - fingers[:, 1]).unsqueeze(1) / 2.0
         return torch.cat([arm_q, arm_qd, opening], dim=1)
 
+    # Reward and success are deferred to the Tracking task ticket (#8).
     def _evaluate(self, fresh=None, update=True):
         return {"success": torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
                 "elapsed_steps": self.elapsed_steps.clone()}
