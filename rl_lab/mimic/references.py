@@ -28,6 +28,7 @@ class ReferenceSet(NamedTuple):
     train: list[Reference]
     held_out: list[Reference]
     shapes: dict[str, np.ndarray] | None = None  # body_name -> (P, 18) Object tokens in Object frame
+    shape_origins: dict[str, np.ndarray] | None = None  # body_name -> (3,) Object frame origin in body coords
 
 
 PARKED_THRESHOLD = 5.0  # metres; bodies beyond this are parked out of scene
@@ -109,17 +110,18 @@ def build_references(task: str, demo_file: Path, with_shapes: bool = False) -> R
     train = [refs[i] for i in sorted(indices[:split])]
     held_out = [refs[i] for i in sorted(indices[split:])]
 
-    shapes = None
+    shapes, shape_origins = None, None
     if with_shapes:
         from rl_lab.mimic.shapes import exact_shape_context
         all_bodies = info.movable + info.fixture
-        shapes = {}
+        shapes, shape_origins = {}, {}
         for name in all_bodies:
             bid = model.body(name).id
             ctx = exact_shape_context(model, bid)
             shapes[name] = ctx.tokens
+            shape_origins[name] = ctx.frame_origin
 
-    return ReferenceSet(task, info, train, held_out, shapes)
+    return ReferenceSet(task, info, train, held_out, shapes, shape_origins)
 
 
 def save_references(ref_set: ReferenceSet, path: Path) -> None:
@@ -140,6 +142,10 @@ def save_references(ref_set: ReferenceSet, path: Path) -> None:
             sg = f.create_group("shapes")
             for body, tokens in ref_set.shapes.items():
                 sg.create_dataset(body, data=tokens)
+        if ref_set.shape_origins is not None:
+            og = f.create_group("shape_origins")
+            for body, origin in ref_set.shape_origins.items():
+                og.create_dataset(body, data=origin)
 
 
 def load_references(path: Path) -> ReferenceSet:
@@ -161,4 +167,7 @@ def load_references(path: Path) -> ReferenceSet:
         shapes = None
         if "shapes" in f:
             shapes = {body: f["shapes"][body][:] for body in f["shapes"]}
-    return ReferenceSet(task, info, refs["train"], refs["held_out"], shapes)
+        shape_origins = None
+        if "shape_origins" in f:
+            shape_origins = {body: f["shape_origins"][body][:] for body in f["shape_origins"]}
+    return ReferenceSet(task, info, refs["train"], refs["held_out"], shapes, shape_origins)

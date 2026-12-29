@@ -179,27 +179,4 @@ def superdec_shape_context(model: mujoco.MjModel, body_id: int, superdec_model,
     return ShapeContext(tokens.numpy(), origin)
 
 
-def build_shape_contexts(
-    model: mujoco.MjModel,
-    body_names: list[str],
-    superdec_model=None,
-    device=None,
-    n_points: int = 4096,
-    seed: int = 0,
-) -> dict[str, dict[str, ShapeContext]]:
-    """Build exact and (optionally) SuperDec Shape contexts for the given bodies.
 
-    Returns {"exact": {name: ShapeContext}, "superdec": {name: ShapeContext}}.
-    The "superdec" key is present only if superdec_model is not None.
-    """
-    result: dict[str, dict[str, ShapeContext]] = {"exact": {}}
-    for name in body_names:
-        bid = model.body(name).id
-        result["exact"][name] = exact_shape_context(model, bid)
-    if superdec_model is not None:
-        result["superdec"] = {}
-        for name in body_names:
-            bid = model.body(name).id
-            result["superdec"][name] = superdec_shape_context(
-                model, bid, superdec_model, device, n_points, seed)
-    return result

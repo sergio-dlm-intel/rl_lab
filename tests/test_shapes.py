@@ -156,12 +156,52 @@ def test_shapes_round_trip_through_hdf5(tmp_path):
     from rl_lab.mimic.references import save_references, load_references, ReferenceSet, SceneInfo, Reference
     from rl_lab.mimic.scene import RobotReference
     tokens = np.random.randn(2, sqm.TOKEN_DIM).astype(np.float32)
+    origin = np.array([0.1, 0.2, 0.3], dtype=np.float64)
     shapes = {"cubeA": tokens}
+    shape_origins = {"cubeA": origin}
     info = SceneInfo(movable=["cubeA"], fixture=[], parked=[])
     ref = Reference("demo_0", RobotReference(np.zeros((10, 7)), np.zeros(10)), {"cubeA": np.zeros((10, 7))})
-    rs = ReferenceSet("stack", info, [ref], [], shapes)
+    rs = ReferenceSet("stack", info, [ref], [], shapes, shape_origins)
     path = tmp_path / "refs.hdf5"
     save_references(rs, path)
     loaded = load_references(path)
     assert loaded.shapes is not None
     np.testing.assert_array_equal(loaded.shapes["cubeA"], tokens)
+    assert loaded.shape_origins is not None
+    np.testing.assert_array_equal(loaded.shape_origins["cubeA"], origin)
+
+
+# ---------------------------------------------------------------- SuperDec agreement
+
+
+_has_superdec = False
+try:
+    from rl_lab.superquadrics import SUPERDEC_CKPT
+    _has_superdec = SUPERDEC_CKPT.exists() and torch.cuda.is_available()
+except Exception:
+    pass
+
+
+@pytest.mark.skipif(not _has_superdec, reason="SuperDec checkpoint or CUDA not available")
+def test_superdec_agrees_with_exact_on_box():
+    """SuperDec Shape context surface distance agrees with exact within tolerance (AC 1)."""
+    from rl_lab.mimic.shapes import superdec_shape_context
+    model = _make_model("""
+    <mujoco><worldbody>
+      <body name="obj" pos="0 0 0.5">
+        <geom type="box" size="0.025 0.025 0.025"/>
+      </body>
+    </worldbody></mujoco>""")
+    bid = model.body("obj").id
+    exact = exact_shape_context(model, bid)
+    superdec_model = sqm.load_superdec("cuda")
+    sd = superdec_shape_context(model, bid, superdec_model, "cuda")
+    # Sample points on the exact shape surface and check SuperDec distance
+    exact_tokens = torch.as_tensor(exact.tokens, dtype=torch.float32)
+    sd_tokens = torch.as_tensor(sd.tokens, dtype=torch.float32)
+    g = torch.Generator().manual_seed(0)
+    test_pts = 0.04 * torch.randn(256, 3, generator=g)
+    exact_d = sqm.surface_distance(test_pts, exact_tokens)
+    sd_d = sqm.surface_distance(test_pts, sd_tokens)
+    # Tolerance: within 5 mm for a 2.5 cm half-size cube
+    assert (exact_d - sd_d).abs().max() < 0.005, f"max surface distance mismatch: {(exact_d - sd_d).abs().max():.4f} m"

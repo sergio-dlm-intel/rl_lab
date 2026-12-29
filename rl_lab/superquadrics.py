@@ -113,14 +113,14 @@ def primitive(kind: str, size, R=None, t=None, exponent: float = MIN_SHAPE_EXPON
     edges are only as sharp as `exponent`, by default SuperDec's squarest.
     """
     size = torch.as_tensor(size, dtype=torch.float32).flatten()
+    R = torch.eye(3) if R is None else torch.as_tensor(R, dtype=torch.float32)
+    t = torch.zeros(3) if t is None else torch.as_tensor(t, dtype=torch.float32)
     if kind == "box":
         scale, shape = size, (exponent, exponent)
     elif kind == "cylinder":
         scale, shape = torch.stack([size[0], size[0], size[1]]), (exponent, 1.0)
     elif kind == "capsule":
         # 3 tokens: cylinder trunk + 2 hemisphere caps (spheres at the cap centres).
-        R = torch.eye(3) if R is None else torch.as_tensor(R, dtype=torch.float32)
-        t = torch.zeros(3) if t is None else torch.as_tensor(t, dtype=torch.float32)
         r, h = size[0], size[1]
         trunk = pack(Superquadrics(
             torch.stack([r, r, h]), torch.tensor([exponent, 1.0]), R, t, torch.tensor(1.0)))
@@ -135,8 +135,6 @@ def primitive(kind: str, size, R=None, t=None, exponent: float = MIN_SHAPE_EXPON
         scale, shape = size, (1.0, 1.0)
     else:
         raise ValueError(f"{kind!r} has no superquadric form")
-    R = torch.eye(3) if R is None else torch.as_tensor(R, dtype=torch.float32)
-    t = torch.zeros(3) if t is None else torch.as_tensor(t, dtype=torch.float32)
     return pack(Superquadrics(scale, torch.tensor(shape), R, t, torch.tensor(1.0)))
 
 
