@@ -27,6 +27,7 @@ class ReferenceSet(NamedTuple):
     scene_info: SceneInfo
     train: list[Reference]
     held_out: list[Reference]
+    shapes: dict[str, np.ndarray] | None = None  # body_name -> (P, 18) Object tokens in Object frame
 
 
 PARKED_THRESHOLD = 5.0  # metres; bodies beyond this are parked out of scene
@@ -87,7 +88,7 @@ def task_scene_info(model: mujoco.MjModel, demo_file: Path, n_check: int = 10) -
     return SceneInfo(movable, fixture, parked)
 
 
-def build_references(task: str, demo_file: Path) -> ReferenceSet:
+def build_references(task: str, demo_file: Path, with_shapes: bool = False) -> ReferenceSet:
     """Build the full reference set with a deterministic 900/100 split."""
     with h5py.File(demo_file, "r") as f:
         demo_names = sorted(f["data"].keys())
@@ -108,7 +109,17 @@ def build_references(task: str, demo_file: Path) -> ReferenceSet:
     train = [refs[i] for i in sorted(indices[:split])]
     held_out = [refs[i] for i in sorted(indices[split:])]
 
-    return ReferenceSet(task, info, train, held_out)
+    shapes = None
+    if with_shapes:
+        from rl_lab.mimic.shapes import exact_shape_context
+        all_bodies = info.movable + info.fixture
+        shapes = {}
+        for name in all_bodies:
+            bid = model.body(name).id
+            ctx = exact_shape_context(model, bid)
+            shapes[name] = ctx.tokens
+
+    return ReferenceSet(task, info, train, held_out, shapes)
 
 
 def save_references(ref_set: ReferenceSet, path: Path) -> None:
@@ -125,6 +136,10 @@ def save_references(ref_set: ReferenceSet, path: Path) -> None:
                 dg.create_dataset("gripper", data=r.robot.gripper)
                 for body, pose in r.objects.items():
                     dg.create_dataset(body, data=pose)
+        if ref_set.shapes is not None:
+            sg = f.create_group("shapes")
+            for body, tokens in ref_set.shapes.items():
+                sg.create_dataset(body, data=tokens)
 
 
 def load_references(path: Path) -> ReferenceSet:
@@ -143,4 +158,7 @@ def load_references(path: Path) -> ReferenceSet:
                 objects = {body: dg[body][:] for body in info.movable}
                 split_refs.append(Reference(demo_name, robot, objects))
             refs[split_name] = split_refs
-    return ReferenceSet(task, info, refs["train"], refs["held_out"])
+        shapes = None
+        if "shapes" in f:
+            shapes = {body: f["shapes"][body][:] for body in f["shapes"]}
+    return ReferenceSet(task, info, refs["train"], refs["held_out"], shapes)

@@ -92,6 +92,20 @@ def inside(points: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
     return ((_log_f(_local(points, sq), sq.scale, sq.shape) < 0) & real_mask(tokens)).any(-1)
 
 
+def volume_centroid(tokens: torch.Tensor, grid_step: float = 0.001) -> torch.Tensor:
+    """Volume centroid of the union of real superquadrics: mean position of points inside."""
+    sq = unpack(tokens)
+    mask = real_mask(tokens)
+    real_t = sq.translation[mask]
+    real_s = sq.scale[mask]
+    lo = (real_t - real_s).amin(0) - 0.01
+    hi = (real_t + real_s).amax(0) + 0.01
+    axes = [torch.arange(float(lo[i]), float(hi[i]), grid_step) for i in range(3)]
+    grid = torch.stack(torch.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
+    in_union = inside(grid, tokens)
+    return grid[in_union].mean(0)
+
+
 def primitive(kind: str, size, R=None, t=None, exponent: float = MIN_SHAPE_EXPONENT) -> torch.Tensor:
     """
     One Object token (18,) for a MuJoCo primitive geom: size as in MJCF ("box": half-sizes, "cylinder": radius and
@@ -103,6 +117,18 @@ def primitive(kind: str, size, R=None, t=None, exponent: float = MIN_SHAPE_EXPON
         scale, shape = size, (exponent, exponent)
     elif kind == "cylinder":
         scale, shape = torch.stack([size[0], size[0], size[1]]), (exponent, 1.0)
+    elif kind == "capsule":
+        # 3 tokens: cylinder trunk + 2 hemisphere caps (spheres at the cap centres).
+        R = torch.eye(3) if R is None else torch.as_tensor(R, dtype=torch.float32)
+        t = torch.zeros(3) if t is None else torch.as_tensor(t, dtype=torch.float32)
+        r, h = size[0], size[1]
+        trunk = pack(Superquadrics(
+            torch.stack([r, r, h]), torch.tensor([exponent, 1.0]), R, t, torch.tensor(1.0)))
+        cap_top = pack(Superquadrics(
+            r.expand(3), torch.tensor([1.0, 1.0]), R, t + R[:, 2] * h, torch.tensor(1.0)))
+        cap_bot = pack(Superquadrics(
+            r.expand(3), torch.tensor([1.0, 1.0]), R, t - R[:, 2] * h, torch.tensor(1.0)))
+        return torch.stack([trunk, cap_top, cap_bot])
     elif kind == "sphere":
         scale, shape = size[:1].expand(3), (1.0, 1.0)
     elif kind == "ellipsoid":

@@ -62,3 +62,35 @@ def test_transform_is_batched():
     t = torch.arange(15, dtype=torch.float32).view(5, 3)
     moved = sqm.transform(tokens, torch.eye(3).expand(5, 3, 3), t)
     torch.testing.assert_close(moved[..., sqm.TRANSLATION], t[:, None].expand(5, 3, 3))
+
+
+def test_capsule_axis_is_local_z():
+    tokens = sqm.primitive("capsule", (0.01, 0.05))  # (3, 18): trunk + 2 caps
+    assert tokens.shape == (3, TOKEN_DIM)
+    assert sqm.inside(torch.tensor([0.009, 0.0, 0.03]), tokens)
+    assert sqm.inside(torch.tensor([0.0, 0.0, 0.055]), tokens)
+    assert sqm.inside(torch.tensor([0.0, 0.0, -0.055]), tokens)
+    assert not sqm.inside(torch.tensor([0.0, 0.0, 0.065]), tokens)
+    assert not sqm.inside(torch.tensor([0.012, 0.0, 0.0]), tokens)
+
+
+def test_volume_centroid_of_single_box_is_its_centre():
+    tokens = box((0.02, 0.03, 0.04), t=(0.1, 0.2, 0.3))[None]
+    centroid = sqm.volume_centroid(tokens)
+    torch.testing.assert_close(centroid, torch.tensor([0.1, 0.2, 0.3]), atol=1e-3, rtol=0)
+
+
+def test_volume_centroid_of_two_boxes_is_between_them():
+    t1 = box((0.02,) * 3, t=(-0.05, 0.0, 0.0))
+    t2 = box((0.02,) * 3, t=(0.05, 0.0, 0.0))
+    tokens = torch.stack([t1, t2])
+    centroid = sqm.volume_centroid(tokens)
+    torch.testing.assert_close(centroid, torch.tensor([0.0, 0.0, 0.0]), atol=1e-3, rtol=0)
+
+
+def test_volume_centroid_ignores_ghost_slots():
+    t1 = box((0.02,) * 3, t=(0.0, 0.0, 0.0))
+    t2 = box((0.5,) * 3, t=(10.0, 0.0, 0.0), exist=0.1)
+    tokens = torch.stack([t1, t2])
+    centroid = sqm.volume_centroid(tokens)
+    torch.testing.assert_close(centroid, torch.tensor([0.0, 0.0, 0.0]), atol=1e-3, rtol=0)
