@@ -55,3 +55,35 @@ def test_joint_pd_replay_tracks_the_robot_reference_within_a_few_degrees(stack_m
     assert error.arm_deg.mean() < 1.0
     assert error.gripper_mm.max() < GRIPPER_MAX_MM
     assert error.gripper_mm.mean() < GRIPPER_MEAN_MM
+
+
+# ── Object tracking error (#7) ──
+
+
+def test_object_tracking_error_returns_per_body_pos_and_ori_and_ee(stack_model):
+    states = scene.demo_states(stack_model, scene.DEMO_FILES["stack"], "demo_0")
+    ctrl = scene.replay_ctrl(scene.robot_reference(stack_model, states))
+    sim = scene.simulate(stack_model, states.qpos[0], states.qvel[0], ctrl)
+    movable = ["cubeA_main", "cubeB_main"]
+    err = scene.object_tracking_error(stack_model, states, sim, movable)
+    T = len(sim.qpos)
+    # One entry per Movable body.
+    assert set(err.obj_pos_m.keys()) == set(movable)
+    assert set(err.obj_ori_rad.keys()) == set(movable)
+    for name in movable:
+        assert err.obj_pos_m[name].shape == (T,)
+        assert err.obj_ori_rad[name].shape == (T,)
+    assert err.ee_pos_m.shape == (T,)
+
+
+def test_object_tracking_error_is_small_on_nominal_replay(stack_model):
+    """Replaying the Robot reference should keep objects close to their demo trajectory."""
+    states = scene.demo_states(stack_model, scene.DEMO_FILES["stack"], "demo_0")
+    ctrl = scene.replay_ctrl(scene.robot_reference(stack_model, states))
+    sim = scene.simulate(stack_model, states.qpos[0], states.qvel[0], ctrl)
+    movable = ["cubeA_main", "cubeB_main"]
+    err = scene.object_tracking_error(stack_model, states, sim, movable)
+    for name in movable:
+        assert err.obj_pos_m[name].max() < 0.05, f"{name} pos error too large"
+        assert err.obj_ori_rad[name].max() < 0.8, f"{name} ori error too large"
+    assert err.ee_pos_m.max() < 0.15, "EE pos error too large"

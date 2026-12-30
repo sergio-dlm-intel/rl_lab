@@ -49,6 +49,12 @@ class TrackingError(NamedTuple):
     gripper_mm: np.ndarray  # (T,) |per-finger opening error|
 
 
+class ObjectTrackingError(NamedTuple):
+    obj_pos_m: dict[str, np.ndarray]  # body -> (T,) position error in metres
+    obj_ori_rad: dict[str, np.ndarray]  # body -> (T,) orientation error in radians
+    ee_pos_m: np.ndarray  # (T,) end-effector position error in metres
+
+
 def demo_xml(demo_file: Path, demo: str) -> str:
     with h5py.File(demo_file, "r") as f:
         xml = f["data"][demo].attrs["model_file"]
@@ -119,6 +125,53 @@ def tracking_error(model: mujoco.MjModel, demo: SimStates, sim: SimStates) -> Tr
         np.rad2deg(np.abs(sim.qvel[:, arm_dofs] - demo.qvel[1:, arm_dofs])),
         1e3 * np.abs(achieved.gripper - ref.gripper[1:]),
     )
+
+
+EE_SITE = "gripper0_grip_site"
+
+
+def _quat_angle(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Angle (rad) between wxyz quaternions, shape (...,)."""
+    return 2.0 * np.arccos(np.clip(np.abs(np.sum(a * b, axis=-1)), 0.0, 1.0))
+
+
+def _site_positions(model: mujoco.MjModel, states: SimStates, site_id: int) -> np.ndarray:
+    """Compute (T, 3) site positions from qpos via mj_forward (CPU)."""
+    data = mujoco.MjData(model)
+    T = len(states.qpos)
+    pos = np.empty((T, 3))
+    for t in range(T):
+        data.qpos[:] = states.qpos[t]
+        data.qvel[:] = states.qvel[t]
+        mujoco.mj_forward(model, data)
+        pos[t] = data.site_xpos[site_id].copy()
+    return pos
+
+
+def _free_joint_qposadr(model: mujoco.MjModel, body_name: str) -> int:
+    body_id = model.body(body_name).id
+    for i in range(model.njnt):
+        if model.jnt_type[i] == 0 and model.jnt_bodyid[i] == body_id:
+            return model.jnt_qposadr[i]
+    raise ValueError(f"no free joint on body {body_name}")
+
+
+def object_tracking_error(
+    model: mujoco.MjModel, demo: SimStates, sim: SimStates, movable: list[str],
+) -> ObjectTrackingError:
+    """Object-pose and EE-position error of sim[t] vs demo[t + 1] (same convention as tracking_error)."""
+    obj_pos, obj_ori = {}, {}
+    for name in movable:
+        adr = _free_joint_qposadr(model, name)
+        ref_pose = demo.qpos[1:, adr : adr + 7]
+        sim_pose = sim.qpos[:, adr : adr + 7]
+        obj_pos[name] = np.linalg.norm(sim_pose[:, :3] - ref_pose[:, :3], axis=1)
+        obj_ori[name] = _quat_angle(sim_pose[:, 3:7], ref_pose[:, 3:7])
+    ee_id = model.site(EE_SITE).id
+    ref_ee = _site_positions(model, demo, ee_id)[1:]
+    sim_ee = _site_positions(model, sim, ee_id)
+    ee_err = np.linalg.norm(sim_ee - ref_ee, axis=1)
+    return ObjectTrackingError(obj_pos, obj_ori, ee_err)
 
 
 def replay_ctrl(ref: RobotReference) -> np.ndarray:

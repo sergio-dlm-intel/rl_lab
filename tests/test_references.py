@@ -106,3 +106,41 @@ def test_cache_round_trip(stack_model, tmp_path):
     np.testing.assert_array_equal(orig.robot.gripper, back.robot.gripper)
     for name in orig.objects:
         np.testing.assert_array_equal(orig.objects[name], back.objects[name])
+
+
+# ── Seam C: feasibility filter (#7) ──
+
+
+def test_check_feasibility_returns_bool_mask_over_all_refs(stack_model):
+    ref_set = references.build_references("stack", STACK_D0)
+    # Check a small subset to keep the test fast.
+    small = references.ReferenceSet(
+        ref_set.task, ref_set.scene_info, ref_set.train[:2], ref_set.held_out[:1],
+    )
+    feasible = references.check_feasibility(small, STACK_D0)
+    assert feasible.dtype == bool
+    assert feasible.shape == (3,)  # 2 train + 1 held_out
+
+
+def test_nominal_stack_demos_are_feasible(stack_model):
+    """The first few Stack demos should replay without tripping the thresholds."""
+    ref_set = references.build_references("stack", STACK_D0)
+    small = references.ReferenceSet(
+        ref_set.task, ref_set.scene_info, ref_set.train[:3], [],
+    )
+    feasible = references.check_feasibility(small, STACK_D0)
+    assert feasible.all(), f"expected all feasible, got {feasible}"
+
+
+def test_feasible_mask_persists_through_save_load(stack_model, tmp_path):
+    ref_set = references.build_references("stack", STACK_D0)
+    small = references.ReferenceSet(
+        ref_set.task, ref_set.scene_info, ref_set.train[:2], ref_set.held_out[:1],
+    )
+    feasible = references.check_feasibility(small, STACK_D0)
+    with_mask = small._replace(feasible=feasible)
+    cache = tmp_path / "feasible_test.h5"
+    references.save_references(with_mask, cache)
+    loaded = references.load_references(cache)
+    assert loaded.feasible is not None
+    np.testing.assert_array_equal(loaded.feasible, feasible)

@@ -29,6 +29,7 @@ class ReferenceSet(NamedTuple):
     held_out: list[Reference]
     shapes: dict[str, np.ndarray] | None = None  # body_name -> (P, 18) Object tokens in Object frame
     shape_origins: dict[str, np.ndarray] | None = None  # body_name -> (3,) Object frame origin in body coords
+    feasible: np.ndarray | None = None  # (len(train) + len(held_out),) bool mask
 
 
 PARKED_THRESHOLD = 5.0  # metres; bodies beyond this are parked out of scene
@@ -124,6 +125,55 @@ def build_references(task: str, demo_file: Path, with_shapes: bool = False) -> R
     return ReferenceSet(task, info, train, held_out, shapes, shape_origins)
 
 
+# Feasibility thresholds from the spec (issue #1, user story 18).
+OBJ_POS_THRESHOLD_M = 0.05
+OBJ_ORI_THRESHOLD_RAD = 0.8
+EE_POS_THRESHOLD_M = 0.15
+
+
+def _obj_errors(model, demo, sim, movable):
+    """Cheap object-pose errors from qpos (no forward kinematics)."""
+    pos, ori = {}, {}
+    for name in movable:
+        adr = scene._free_joint_qposadr(model, name)
+        ref_pose = demo.qpos[1:, adr : adr + 7]
+        sim_pose = sim.qpos[:, adr : adr + 7]
+        pos[name] = np.linalg.norm(sim_pose[:, :3] - ref_pose[:, :3], axis=1)
+        ori[name] = scene._quat_angle(sim_pose[:, 3:7], ref_pose[:, 3:7])
+    return pos, ori
+
+
+def check_feasibility(
+    ref_set: ReferenceSet, demo_file: Path,
+    on_ref: "callable | None" = None,
+) -> np.ndarray:
+    """Replay each Reference's Robot reference and flag infeasible ones (#7).
+
+    ``on_ref(i, n, demo, reasons)`` is called after each Reference if provided.
+    """
+    all_refs = list(ref_set.train) + list(ref_set.held_out)
+    model = scene.load_demo_model(demo_file, all_refs[0].demo)
+    feasible = np.ones(len(all_refs), dtype=bool)
+    for i, ref in enumerate(all_refs):
+        ctrl = scene.replay_ctrl(ref.robot)
+        states0 = scene.demo_states(model, demo_file, ref.demo)
+        sim = scene.simulate(model, states0.qpos[0], states0.qvel[0], ctrl)
+        obj_pos, obj_ori = _obj_errors(model, states0, sim, ref_set.scene_info.movable)
+        reasons = []
+        for name in ref_set.scene_info.movable:
+            max_pos = float(obj_pos[name].max())
+            max_ori = float(obj_ori[name].max())
+            if max_pos > OBJ_POS_THRESHOLD_M:
+                reasons.append(f"{name} pos {max_pos:.4f} m")
+            if max_ori > OBJ_ORI_THRESHOLD_RAD:
+                reasons.append(f"{name} ori {max_ori:.3f} rad")
+        if reasons:
+            feasible[i] = False
+        if on_ref is not None:
+            on_ref(i, len(all_refs), ref.demo, reasons)
+    return feasible
+
+
 def save_references(ref_set: ReferenceSet, path: Path) -> None:
     """Save a ReferenceSet to an HDF5 file."""
     import json
@@ -146,6 +196,8 @@ def save_references(ref_set: ReferenceSet, path: Path) -> None:
             og = f.create_group("shape_origins")
             for body, origin in ref_set.shape_origins.items():
                 og.create_dataset(body, data=origin)
+        if ref_set.feasible is not None:
+            f.create_dataset("feasible", data=ref_set.feasible.astype(np.uint8))
 
 
 def load_references(path: Path) -> ReferenceSet:
@@ -170,4 +222,7 @@ def load_references(path: Path) -> ReferenceSet:
         shape_origins = None
         if "shape_origins" in f:
             shape_origins = {body: f["shape_origins"][body][:] for body in f["shape_origins"]}
-    return ReferenceSet(task, info, refs["train"], refs["held_out"], shapes, shape_origins)
+        feasible = None
+        if "feasible" in f:
+            feasible = f["feasible"][:].astype(bool)
+    return ReferenceSet(task, info, refs["train"], refs["held_out"], shapes, shape_origins, feasible)
