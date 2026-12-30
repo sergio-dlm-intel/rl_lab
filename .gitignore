@@ -6,3 +6,4 @@ logs/
 /results/
 *.egg-info/
 .pytest_cache/
+rl_lab/mimic/data/
