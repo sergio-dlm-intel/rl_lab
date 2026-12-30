@@ -49,6 +49,11 @@ class TrackingError(NamedTuple):
     gripper_mm: np.ndarray  # (T,) |per-finger opening error|
 
 
+class ObjectPoseError(NamedTuple):
+    pos_m: dict[str, np.ndarray]  # body -> (T,) position error in metres
+    ori_rad: dict[str, np.ndarray]  # body -> (T,) orientation error in radians
+
+
 class ObjectTrackingError(NamedTuple):
     obj_pos_m: dict[str, np.ndarray]  # body -> (T,) position error in metres
     obj_ori_rad: dict[str, np.ndarray]  # body -> (T,) orientation error in radians
@@ -156,22 +161,30 @@ def _free_joint_qposadr(model: mujoco.MjModel, body_name: str) -> int:
     raise ValueError(f"no free joint on body {body_name}")
 
 
-def object_tracking_error(
+def object_pose_error(
     model: mujoco.MjModel, demo: SimStates, sim: SimStates, movable: list[str],
-) -> ObjectTrackingError:
-    """Object-pose and EE-position error of sim[t] vs demo[t + 1] (same convention as tracking_error)."""
-    obj_pos, obj_ori = {}, {}
+) -> ObjectPoseError:
+    """Object-pose error of sim[t] vs demo[t + 1] (cheap, from qpos only)."""
+    pos, ori = {}, {}
     for name in movable:
         adr = _free_joint_qposadr(model, name)
         ref_pose = demo.qpos[1:, adr : adr + 7]
         sim_pose = sim.qpos[:, adr : adr + 7]
-        obj_pos[name] = np.linalg.norm(sim_pose[:, :3] - ref_pose[:, :3], axis=1)
-        obj_ori[name] = _quat_angle(sim_pose[:, 3:7], ref_pose[:, 3:7])
+        pos[name] = np.linalg.norm(sim_pose[:, :3] - ref_pose[:, :3], axis=1)
+        ori[name] = _quat_angle(sim_pose[:, 3:7], ref_pose[:, 3:7])
+    return ObjectPoseError(pos, ori)
+
+
+def object_tracking_error(
+    model: mujoco.MjModel, demo: SimStates, sim: SimStates, movable: list[str],
+) -> ObjectTrackingError:
+    """Object-pose and EE-position error of sim[t] vs demo[t + 1] (same convention as tracking_error)."""
+    ope = object_pose_error(model, demo, sim, movable)
     ee_id = model.site(EE_SITE).id
     ref_ee = _site_positions(model, demo, ee_id)[1:]
     sim_ee = _site_positions(model, sim, ee_id)
     ee_err = np.linalg.norm(sim_ee - ref_ee, axis=1)
-    return ObjectTrackingError(obj_pos, obj_ori, ee_err)
+    return ObjectTrackingError(ope.pos_m, ope.ori_rad, ee_err)
 
 
 def replay_ctrl(ref: RobotReference) -> np.ndarray:

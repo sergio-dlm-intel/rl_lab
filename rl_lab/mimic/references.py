@@ -128,24 +128,11 @@ def build_references(task: str, demo_file: Path, with_shapes: bool = False) -> R
 # Feasibility thresholds from the spec (issue #1, user story 18).
 OBJ_POS_THRESHOLD_M = 0.05
 OBJ_ORI_THRESHOLD_RAD = 0.8
-EE_POS_THRESHOLD_M = 0.15
-
-
-def _obj_errors(model, demo, sim, movable):
-    """Cheap object-pose errors from qpos (no forward kinematics)."""
-    pos, ori = {}, {}
-    for name in movable:
-        adr = scene._free_joint_qposadr(model, name)
-        ref_pose = demo.qpos[1:, adr : adr + 7]
-        sim_pose = sim.qpos[:, adr : adr + 7]
-        pos[name] = np.linalg.norm(sim_pose[:, :3] - ref_pose[:, :3], axis=1)
-        ori[name] = scene._quat_angle(sim_pose[:, 3:7], ref_pose[:, 3:7])
-    return pos, ori
 
 
 def check_feasibility(
     ref_set: ReferenceSet, demo_file: Path,
-    on_ref: "callable | None" = None,
+    on_ref=None,
 ) -> np.ndarray:
     """Replay each Reference's Robot reference and flag infeasible ones (#7).
 
@@ -158,11 +145,11 @@ def check_feasibility(
         ctrl = scene.replay_ctrl(ref.robot)
         states0 = scene.demo_states(model, demo_file, ref.demo)
         sim = scene.simulate(model, states0.qpos[0], states0.qvel[0], ctrl)
-        obj_pos, obj_ori = _obj_errors(model, states0, sim, ref_set.scene_info.movable)
+        ope = scene.object_pose_error(model, states0, sim, ref_set.scene_info.movable)
         reasons = []
         for name in ref_set.scene_info.movable:
-            max_pos = float(obj_pos[name].max())
-            max_ori = float(obj_ori[name].max())
+            max_pos = float(ope.pos_m[name].max())
+            max_ori = float(ope.ori_rad[name].max())
             if max_pos > OBJ_POS_THRESHOLD_M:
                 reasons.append(f"{name} pos {max_pos:.4f} m")
             if max_ori > OBJ_ORI_THRESHOLD_RAD:

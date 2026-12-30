@@ -63,7 +63,6 @@ def main():
         "thresholds": {
             "obj_pos_m": references.OBJ_POS_THRESHOLD_M,
             "obj_ori_rad": references.OBJ_ORI_THRESHOLD_RAD,
-            "ee_pos_m": references.EE_POS_THRESHOLD_M,
         },
         "infeasible": infeasible_reasons,
     }
