@@ -142,6 +142,75 @@ def test_diverged_world_is_reset_others_untouched():
     env.close()
 
 
+def test_sim_context_obs_key(env4):
+    """sim_context obs key exposes joint calibration offsets (7 floats per env)."""
+    from rl_lab.mimic.tracking_env import SIM_CONTEXT_DIM
+
+    obs, _ = env4.reset(seed=42)
+    assert "sim_context" in obs
+    assert obs["sim_context"].shape == (env4.num_envs, SIM_CONTEXT_DIM)
+    # After reset, offsets are randomized so at least some are nonzero.
+    assert (obs["sim_context"].abs() > 0).any(), "cal offsets should be randomized on reset"
+    # The obs should match the internal state.
+    assert torch.allclose(obs["sim_context"], env4._joint_cal_offset)
+
+
+def test_task_success_cubes_stacked():
+    """task_success is True when cubeA is placed on top of cubeB."""
+    import warp as wp
+    from rl_lab.mimic.tracking_env import StackTrackingEnv, STACK_Z_OFFSET
+
+    env = StackTrackingEnv(2, max_episode_steps=50)
+    env.reset(seed=0)
+    action = torch.zeros(2, 8, device=env.device)
+    env.step(action)
+    # Place cubeA on top of cubeB in world 0.
+    qp = env._d.qpos.numpy()
+    cubeA_adr = env._obj_qpos_ids[0][0]
+    cubeB_adr = env._obj_qpos_ids[1][0]
+    cubeB_pos = qp[0, cubeB_adr:cubeB_adr + 3].copy()
+    qp[0, cubeA_adr:cubeA_adr + 3] = cubeB_pos + [0.0, 0.0, STACK_Z_OFFSET]
+    wp.copy(env._d.qpos, wp.array(qp, dtype=float))
+    import mujoco_warp as mjw
+    mjw.kinematics(env._m, env._d)
+    success = env._check_task_success()
+    assert success[0].item(), "cubeA on cubeB should be task success"
+    assert not success[1].item(), "world 1 unchanged, should not be success"
+    env.close()
+
+
+def test_task_success_once_in_info():
+    """task_success_once accumulates across steps and appears in final_info."""
+    from rl_lab.mimic.tracking_env import StackTrackingEnv
+
+    env = StackTrackingEnv(2, max_episode_steps=50)
+    env.reset(seed=0)
+    action = torch.zeros(2, 8, device=env.device)
+    _, _, _, _, info = env.step(action)
+    assert "task_success" in info
+    assert "task_success_once" in info
+    env.close()
+
+
+def test_task_success_once_in_final_info_episode():
+    """task_success_once appears in final_info['episode'] on episode end."""
+    from rl_lab.mimic.tracking_env import StackTrackingEnv
+
+    env = StackTrackingEnv(2, max_episode_steps=5)
+    env.reset(seed=0)
+    action = torch.zeros(2, 8, device=env.device)
+    for _ in range(20):
+        _, _, terminated, truncated, info = env.step(action)
+        done = terminated | truncated
+        if done.any() and "final_info" in info:
+            ep = info["final_info"]["episode"]
+            assert "task_success_once" in ep
+            break
+    else:
+        pytest.fail("no episode ended in 20 steps")
+    env.close()
+
+
 @pytest.mark.slow
 def test_throughput_at_2048_envs():
     import time

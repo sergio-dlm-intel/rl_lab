@@ -44,6 +44,12 @@ MASK_DIM = MAX_OBJ_SLOTS
 
 # Sim-context randomization (joint calibration offsets applied per env on reset).
 JOINT_CAL_RANGE = 0.02  # rad
+SIM_CONTEXT_DIM = 7  # joint calibration offsets
+
+# Robosuite Stack task success: cubeA on cubeB.
+STACK_XY_THRESH = 0.02  # m
+STACK_Z_OFFSET = 0.045  # cubeB_half_z (0.025) + cubeA_half_z (0.02)
+STACK_Z_TOL = 0.01      # m
 
 # Noise magnitudes for observations.
 JOINT_POS_NOISE = 0.005  # rad
@@ -101,6 +107,7 @@ class StackTrackingEnv(VectorTaskEnv):
             "objects": (OBJ_DIM,),
             "goal": (GOAL_DIM,),
             "obj_mask": (MASK_DIM,),
+            "sim_context": (SIM_CONTEXT_DIM,),
         }
         if self._shape_tokens is not None:
             from rl_lab.superquadrics import TOKEN_DIM
@@ -235,6 +242,26 @@ class StackTrackingEnv(VectorTaskEnv):
         self._cur_ref_ee_quat = torch.zeros(num_envs, max_T, 4, device=device)
 
         self._terminated = torch.zeros(num_envs, dtype=torch.bool, device=device)
+        self._task_success_once = torch.zeros(num_envs, dtype=torch.bool, device=device)
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = super().step(action)
+        # Inject task_success_once into episode dict for the eval harness.
+        # info["final_info"] was captured before auto-reset, so its
+        # "task_success_once" still has the pre-reset accumulated value.
+        if "final_info" in info and "episode" in info["final_info"]:
+            info["final_info"]["episode"]["task_success_once"] = info["final_info"]["task_success_once"]
+        return obs, reward, terminated, truncated, info
+
+    def reset(self, *, seed=None, options=None):
+        obs, info = super().reset(seed=seed, options=options)
+        env_idx = (options or {}).get("env_idx")
+        if env_idx is None:
+            self._task_success_once[:] = False
+        else:
+            idx = torch.as_tensor(env_idx, device=self.device).flatten()
+            self._task_success_once[idx] = False
+        return obs, info
 
     def _sample_ref(self, n: int) -> torch.Tensor:
         """Return-based reset sampling: lower-return references sampled more often."""
@@ -368,6 +395,7 @@ class StackTrackingEnv(VectorTaskEnv):
             "objects": obj_padded.flatten(1),
             "goal": torch.cat(goal_frames, dim=1),
             "obj_mask": self._obj_mask.float(),
+            "sim_context": self._joint_cal_offset,
         }
         if self._shape_tokens is not None:
             obs["shape_context"] = self._shape_context_flat
@@ -377,6 +405,8 @@ class StackTrackingEnv(VectorTaskEnv):
         if not update:
             return {
                 "success": torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+                "task_success": torch.zeros(self.num_envs, dtype=torch.bool, device=self.device),
+                "task_success_once": self._task_success_once.clone(),
                 "elapsed_steps": self.elapsed_steps.clone(),
             }
 
@@ -414,11 +444,18 @@ class StackTrackingEnv(VectorTaskEnv):
             terminated[fresh] = False
         self._terminated = terminated
 
+        task_success = self._check_task_success()
+        if fresh is not None:
+            task_success[fresh] = False
+
         if update:
+            self._task_success_once |= task_success
             self._ref_step = (t + 1).clamp(max=self._ref_max_step)
 
         return {
             "success": terminated,
+            "task_success": task_success,
+            "task_success_once": self._task_success_once.clone(),
             "elapsed_steps": self.elapsed_steps.clone(),
             "obj_pos_err": obj_pos_err,
             "obj_ori_err": obj_ori_err,
@@ -445,6 +482,18 @@ class StackTrackingEnv(VectorTaskEnv):
             joint_lo=self._joint_lo,
             joint_hi=self._joint_hi,
         )
+
+    def _check_task_success(self):
+        """Robosuite Stack success: cubeA on top of cubeB."""
+        if self._n_movable < 2:
+            return torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        obj_poses = self._get_obj_poses()  # (B, N_movable, 7)
+        cubeA_pos = obj_poses[:, 0, :3]
+        cubeB_pos = obj_poses[:, 1, :3]
+        xy_ok = (cubeA_pos[:, :2] - cubeB_pos[:, :2]).norm(dim=1) < STACK_XY_THRESH
+        z_target = cubeB_pos[:, 2] + STACK_Z_OFFSET
+        z_ok = (cubeA_pos[:, 2] - z_target).abs() < STACK_Z_TOL
+        return xy_ok & z_ok
 
     def _sim_error(self):
         return ~torch.isfinite(self._qpos_t).all(dim=1)
