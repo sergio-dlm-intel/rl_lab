@@ -42,6 +42,9 @@ GOAL_PER_FRAME = 7 + 7 + MAX_OBJ_SLOTS * 7  # arm_q, ee_pose(3+4), obj_poses
 GOAL_DIM = GOAL_LEN * GOAL_PER_FRAME
 MASK_DIM = MAX_OBJ_SLOTS
 
+# Sim-context randomization (joint calibration offsets applied per env on reset).
+JOINT_CAL_RANGE = 0.02  # rad
+
 # Noise magnitudes for observations.
 JOINT_POS_NOISE = 0.005  # rad
 JOINT_VEL_NOISE = 0.05   # rad/s
@@ -54,19 +57,9 @@ def _joint_dof_ids(model, names):
 
 def _mat_to_quat_np(R):
     """3x3 rotation matrix -> wxyz quaternion (numpy, single)."""
-    tr = R[0, 0] + R[1, 1] + R[2, 2]
-    if tr > 0:
-        s = 2 * np.sqrt(tr + 1)
-        return np.array([s / 4, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s])
-    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
-        s = 2 * np.sqrt(1 + R[0, 0] - R[1, 1] - R[2, 2])
-        return np.array([(R[2, 1] - R[1, 2]) / s, s / 4, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s])
-    elif R[1, 1] > R[2, 2]:
-        s = 2 * np.sqrt(1 + R[1, 1] - R[0, 0] - R[2, 2])
-        return np.array([(R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, s / 4, (R[1, 2] + R[2, 1]) / s])
-    else:
-        s = 2 * np.sqrt(1 + R[2, 2] - R[0, 0] - R[1, 1])
-        return np.array([(R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, s / 4])
+    q = np.empty(4)
+    mujoco.mju_mat2Quat(q, R.ravel())
+    return q
 
 
 class StackTrackingEnv(VectorTaskEnv):
@@ -109,6 +102,10 @@ class StackTrackingEnv(VectorTaskEnv):
             "goal": (GOAL_DIM,),
             "obj_mask": (MASK_DIM,),
         }
+        if self._shape_tokens is not None:
+            from rl_lab.superquadrics import TOKEN_DIM
+            shape_dim = MAX_OBJ_SLOTS * self._n_shape_tokens * TOKEN_DIM
+            obs_dim["shape_context"] = (shape_dim,)
         super().__init__(num_envs, obs_dim, ACT_DIM, device, scene.CONTROL_DT, max_episode_steps, ignore_terminations)
 
         self._substeps = round(scene.CONTROL_DT / self._mjm.opt.timestep)
@@ -117,9 +114,18 @@ class StackTrackingEnv(VectorTaskEnv):
 
     def _setup_refs(self, refs, ref_set):
         """Build the reference table and object-slot mapping."""
+        self._shape_tokens = None
         if ref_set is not None and refs is None:
             refs = ref_set.train
             self._movable_names = list(ref_set.scene_info.movable)
+            if ref_set.shapes is not None:
+                from rl_lab.superquadrics import TOKEN_DIM
+                self._n_shape_tokens = max(v.shape[0] for v in ref_set.shapes.values())
+                shape = np.zeros((MAX_OBJ_SLOTS, self._n_shape_tokens, TOKEN_DIM))
+                for j, name in enumerate(ref_set.scene_info.movable):
+                    tok = ref_set.shapes[name]
+                    shape[j, :tok.shape[0]] = tok
+                self._shape_tokens = shape
         elif refs is not None:
             self._movable_names = list(refs[0].objects.keys())
         else:
@@ -205,6 +211,16 @@ class StackTrackingEnv(VectorTaskEnv):
 
         self._history = torch.zeros(num_envs, HISTORY_LEN, PROPRIO_PER_FRAME, device=device)
         self._prev_action = torch.zeros(num_envs, ACT_DIM, device=device)
+        self._prev_prev_action = torch.zeros(num_envs, ACT_DIM, device=device)
+
+        # Sim context: per-env joint calibration offsets (added to arm ctrl setpoints).
+        self._joint_cal_offset = torch.zeros(num_envs, 7, device=device)
+
+        # Shape context: constant per episode, set on reset if shapes were provided.
+        if self._shape_tokens is not None:
+            from rl_lab.superquadrics import TOKEN_DIM
+            shape_flat = torch.tensor(self._shape_tokens, dtype=torch.float32, device=device).flatten()
+            self._shape_context_flat = shape_flat.unsqueeze(0).expand(num_envs, -1).contiguous()
 
         self._ref_returns = torch.zeros(len(self._refs), device=device)
         self._ref_counts = torch.zeros(len(self._refs), dtype=torch.long, device=device)
@@ -260,12 +276,16 @@ class StackTrackingEnv(VectorTaskEnv):
         self._ref_step[env_idx] = 0
         self._history[env_idx] = 0.0
         self._prev_action[env_idx] = 0.0
+        self._prev_prev_action[env_idx] = 0.0
         self._terminated[env_idx] = False
+        # Randomize sim context: joint calibration offsets.
+        self._joint_cal_offset[env_idx] = (2 * torch.rand(n, 7, generator=self._rng, device=self.device) - 1) * JOINT_CAL_RANGE
         # Update site data (EE pos/mat) from the new qpos without stepping physics.
         mjw.kinematics(self._m, self._d)
 
     def _apply_action(self, action):
         ctrl = self._default_ctrl_t + action * 0.5 * self._ctrl_range_t
+        ctrl[:, :7] = ctrl[:, :7] + self._joint_cal_offset
         self._ctrl_t.copy_(ctrl)
         if self._graph is None:
             with wp.ScopedCapture() as capture:
@@ -273,6 +293,7 @@ class StackTrackingEnv(VectorTaskEnv):
                     mjw.step(self._m, self._d)
             self._graph = capture.graph
         wp.capture_launch(self._graph)
+        self._prev_prev_action = self._prev_action
         self._prev_action = action.clone()
 
     def _get_arm_q(self):
@@ -342,12 +363,15 @@ class StackTrackingEnv(VectorTaskEnv):
             goal_frame = torch.cat([rel_arm, rel_ee_pos, ref_ee_quat_t, rel_obj.flatten(1)], dim=1)
             goal_frames.append(goal_frame)
 
-        return {
+        obs = {
             "proprio": self._history.flatten(1),
             "objects": obj_padded.flatten(1),
             "goal": torch.cat(goal_frames, dim=1),
             "obj_mask": self._obj_mask.float(),
         }
+        if self._shape_tokens is not None:
+            obs["shape_context"] = self._shape_context_flat
+        return obs
 
     def _evaluate(self, fresh=None, update=True):
         if not update:
@@ -416,7 +440,7 @@ class StackTrackingEnv(VectorTaskEnv):
             joint_pos_err=info["joint_pos_err"],
             gripper_err=info["gripper_err"],
             action=self._prev_action,
-            prev_action=self._prev_action,
+            prev_action=self._prev_prev_action,
             joint_pos=self._get_arm_q(),
             joint_lo=self._joint_lo,
             joint_hi=self._joint_hi,
